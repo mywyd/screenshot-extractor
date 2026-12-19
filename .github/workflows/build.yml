@@ -29,12 +29,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install "opencv-python==4.5.5.62" "numpy==1.26.4" pillow windnd pyinstaller
 
+      - name: Generate app icon
+        shell: pwsh
+        run: |
+          $env:PYTHONUTF8 = "1"
+          $env:PYTHONIOENCODING = "utf-8"
+          python make_icon.py
+
       - name: Build single-file EXE
         shell: pwsh
         run: |
           $env:PYTHONUTF8 = "1"
           $env:PYTHONIOENCODING = "utf-8"
-          pyinstaller --noconfirm --clean --onefile --windowed --name "ScreenshotExtractor" --collect-all cv2 --hidden-import windnd extract_tool.py
+          pyinstaller --noconfirm --clean --onefile --windowed --name "ScreenshotExtractor" --icon "app.ico" --collect-all cv2 --hidden-import windnd --add-data "app.ico;." --add-data "app.png;." extract_tool.py
           Write-Host "===== dist 目录内容 ====="
           Get-ChildItem dist
 
