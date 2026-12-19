@@ -186,7 +186,7 @@ class ScreenshotExtractorApp:
         gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
         gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
 
-        margin_x = max(20, int(W * 0.06))
+        margin_x = max(25, int(W * 0.07))
         margin_y = max(10, int(H * 0.03))
 
         lx1 = max(0, x - margin_x)
@@ -234,7 +234,10 @@ class ScreenshotExtractorApp:
     @classmethod
     def scan_horizontal_photo_bounds(cls, img, x, y, w, h):
         """
-        从中心向左右扫描非灰白背景列，精准去除左右浅灰边距和翻页箭头
+        精准去除左右灰边/阴影：
+        1. 放宽灰色背景阈值，把半透明遮罩和阴影都判为背景；
+        2. 从中心向左右扫描进入背景后，吸附到附近最强竖直边缘；
+        3. 向内再缩进 3px，切净抗锯齿毛边。
         """
         H, W = img.shape[:2]
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
@@ -247,8 +250,8 @@ class ScreenshotExtractorApp:
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
-        # 浅灰/白 UI 背景：低饱和、高亮度、低梯度
-        gray_bg = (sat < 32) & (val > 165) & (grad < 22)
+        # 放宽 val 阈值，兼容被遮罩压暗的灰底和边缘阴影
+        gray_bg = (sat < 35) & (val > 105) & (grad < 28)
         fg = (~gray_bg).astype(np.float32)
 
         y1 = max(0, y + int(h * 0.08))
@@ -260,39 +263,57 @@ class ScreenshotExtractorApp:
         kernel = np.ones(5, dtype=np.float32) / 5.0
         col_smooth = np.convolve(col_fg, kernel, mode="same")
 
+        col_gx = gx[y1:y2, :].mean(axis=0)
+
         cx = int(x + w / 2)
         cx = min(max(cx, 0), W - 1)
-        min_low_run = 6
-        threshold = 0.35
+        threshold = 0.45
+        min_low_run = 4
 
         # 向左扫描
         left = x
         low_run = 0
+        found_left = False
         for c in range(cx, -1, -1):
             if col_smooth[c] < threshold:
                 low_run += 1
                 if low_run >= min_low_run:
-                    left = min(W - 1, c + min_low_run)
+                    boundary_c = c + min_low_run
+                    s1 = max(0, boundary_c - 6)
+                    s2 = min(W, boundary_c + 8)
+                    if s2 > s1:
+                        peak = s1 + int(np.argmax(col_gx[s1:s2]))
+                        left = min(W - 1, peak + 3)
+                    else:
+                        left = boundary_c
+                    found_left = True
                     break
             else:
                 low_run = 0
-                left = c
-        if low_run < min_low_run:
+        if not found_left:
             left = max(0, x)
 
         # 向右扫描
         right = x + w - 1
         low_run = 0
+        found_right = False
         for c in range(cx, W):
             if col_smooth[c] < threshold:
                 low_run += 1
                 if low_run >= min_low_run:
-                    right = max(0, c - min_low_run)
+                    boundary_c = c - min_low_run
+                    s1 = max(0, boundary_c - 8)
+                    s2 = min(W, boundary_c + 6)
+                    if s2 > s1:
+                        peak = s1 + int(np.argmax(col_gx[s1:s2]))
+                        right = max(0, peak - 3)
+                    else:
+                        right = boundary_c
+                    found_right = True
                     break
             else:
                 low_run = 0
-                right = c
-        if low_run < min_low_run:
+        if not found_right:
             right = min(W - 1, x + w - 1)
 
         if right - left < W * 0.2:
@@ -320,15 +341,12 @@ class ScreenshotExtractorApp:
         gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
         grad = np.sqrt(gx ** 2 + gy ** 2)
 
-        # 前景掩码：彩色、暗部、强纹理
         fg = (sat > 35) | (val < 145) | (grad > 28)
         fg_u8 = fg.astype(np.uint8) * 255
 
-        # 先开运算去掉小箭头/文字/图标，避免它们把轮廓往左右拉宽
         k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
         fg_clean = cv2.morphologyEx(fg_u8, cv2.MORPH_OPEN, k_open)
 
-        # 再闭运算连接照片内部区域
         k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (31, 31))
         closed = cv2.morphologyEx(fg_clean, cv2.MORPH_CLOSE, k_close, iterations=2)
 
@@ -392,9 +410,7 @@ class ScreenshotExtractorApp:
             w = int(w / scale)
             h = int(h / scale)
 
-        # 先做上下/整体边缘吸附
         x, y, w, h = cls.refine_box(img, x, y, w, h)
-        # 再从中心向左右扫描，彻底剥离浅灰侧边和箭头
         x, y, w, h = cls.scan_horizontal_photo_bounds(img, x, y, w, h)
         return x, y, w, h
 
