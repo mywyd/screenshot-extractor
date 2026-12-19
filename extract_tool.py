@@ -180,19 +180,15 @@ class ScreenshotExtractorApp:
 
     @staticmethod
     def refine_box(img, x, y, w, h):
-        """
-        对粗框做边界吸附修正，避免把外围文字/蒙层裁进来或裁掉边缘
-        """
         H, W = img.shape[:2]
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
         gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
         gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
 
-        margin_x = max(10, int(W * 0.03))
+        margin_x = max(20, int(W * 0.06))
         margin_y = max(10, int(H * 0.03))
 
-        # 左右边界吸附：找竖直方向累计梯度最强的列
         lx1 = max(0, x - margin_x)
         lx2 = min(W - 1, x + margin_x)
         rx1 = max(0, x + w - margin_x)
@@ -210,7 +206,6 @@ class ScreenshotExtractorApp:
             if new_x2 > x + 20:
                 w = new_x2 - x
 
-        # 上下边界吸附：找水平方向累计梯度最强的行
         x1 = max(0, x)
         x2 = min(W, x + w)
 
@@ -228,7 +223,6 @@ class ScreenshotExtractorApp:
             if new_y2 > y + 20:
                 h = new_y2 - y
 
-        # 稍微内缩 1~2px 去掉白边/压缩毛边
         inset = 2
         x = min(max(0, x + inset), W - 2)
         y = min(max(0, y + inset), H - 2)
@@ -238,13 +232,80 @@ class ScreenshotExtractorApp:
         return x, y, w, h
 
     @classmethod
-    def extract_main_embedded(cls, img):
+    def scan_horizontal_photo_bounds(cls, img, x, y, w, h):
         """
-        专门针对“文章/资讯/预览页截图，中间只有一张主图”的场景
+        从中心向左右扫描非灰白背景列，精准去除左右浅灰边距和翻页箭头
         """
         H, W = img.shape[:2]
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
-        # 缩放到固定宽度做快速检测，最后再映射回原图坐标
+        gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+        gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+        grad = np.sqrt(gx * gx + gy * gy)
+
+        sat = hsv[:, :, 1].astype(np.float32)
+        val = hsv[:, :, 2].astype(np.float32)
+
+        # 浅灰/白 UI 背景：低饱和、高亮度、低梯度
+        gray_bg = (sat < 32) & (val > 165) & (grad < 22)
+        fg = (~gray_bg).astype(np.float32)
+
+        y1 = max(0, y + int(h * 0.08))
+        y2 = min(H, y + int(h * 0.92))
+        if y2 <= y1:
+            y1, y2 = max(0, y), min(H, y + h)
+
+        col_fg = fg[y1:y2, :].mean(axis=0)
+        kernel = np.ones(5, dtype=np.float32) / 5.0
+        col_smooth = np.convolve(col_fg, kernel, mode="same")
+
+        cx = int(x + w / 2)
+        cx = min(max(cx, 0), W - 1)
+        min_low_run = 6
+        threshold = 0.35
+
+        # 向左扫描
+        left = x
+        low_run = 0
+        for c in range(cx, -1, -1):
+            if col_smooth[c] < threshold:
+                low_run += 1
+                if low_run >= min_low_run:
+                    left = min(W - 1, c + min_low_run)
+                    break
+            else:
+                low_run = 0
+                left = c
+        if low_run < min_low_run:
+            left = max(0, x)
+
+        # 向右扫描
+        right = x + w - 1
+        low_run = 0
+        for c in range(cx, W):
+            if col_smooth[c] < threshold:
+                low_run += 1
+                if low_run >= min_low_run:
+                    right = max(0, c - min_low_run)
+                    break
+            else:
+                low_run = 0
+                right = c
+        if low_run < min_low_run:
+            right = min(W - 1, x + w - 1)
+
+        if right - left < W * 0.2:
+            left, right = x, x + w - 1
+
+        new_x = int(left)
+        new_w = int(right - left + 1)
+        return new_x, y, new_w, h
+
+    @classmethod
+    def extract_main_embedded(cls, img):
+        H, W = img.shape[:2]
+
         proc_w = 640
         scale = proc_w / float(W)
         proc_h = max(1, int(H * scale))
@@ -254,27 +315,22 @@ class ScreenshotExtractorApp:
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
         sat = hsv[:, :, 1].astype(np.float32)
+        val = hsv[:, :, 2].astype(np.float32)
         gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
         gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
         grad = np.sqrt(gx ** 2 + gy ** 2)
 
-        # 局部平均：抑制稀疏文字，突出成片图像区域
-        sat_blur = cv2.blur(sat, (21, 21))
-        grad_blur = cv2.blur(grad, (21, 21))
+        # 前景掩码：彩色、暗部、强纹理
+        fg = (sat > 35) | (val < 145) | (grad > 28)
+        fg_u8 = fg.astype(np.uint8) * 255
 
-        sat_n = sat_blur / (np.percentile(sat_blur, 95) + 1e-6)
-        grad_n = grad_blur / (np.percentile(grad_blur, 95) + 1e-6)
-        score_map = np.clip(0.6 * sat_n + 0.4 * grad_n, 0, 1)
+        # 先开运算去掉小箭头/文字/图标，避免它们把轮廓往左右拉宽
+        k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
+        fg_clean = cv2.morphologyEx(fg_u8, cv2.MORPH_OPEN, k_open)
 
-        # 二值化
-        binary = (score_map > 0.28).astype(np.uint8) * 255
-
-        # 大核闭运算，把整张照片内部连成块
-        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (41, 41))
-        closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, k_close, iterations=2)
-
-        k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
-        closed = cv2.morphologyEx(closed, cv2.MORPH_OPEN, k_open)
+        # 再闭运算连接照片内部区域
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (31, 31))
+        closed = cv2.morphologyEx(fg_clean, cv2.MORPH_CLOSE, k_close, iterations=2)
 
         contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
@@ -288,8 +344,7 @@ class ScreenshotExtractorApp:
             area_ratio = area / float(total_area)
             aspect = w / float(max(h, 1))
 
-            # 过滤上下细条、整屏区域、小图标
-            if area_ratio < 0.08 or area_ratio > 0.88:
+            if area_ratio < 0.08 or area_ratio > 0.90:
                 continue
             if w < proc_w * 0.22 or h < proc_h * 0.12:
                 continue
@@ -301,11 +356,9 @@ class ScreenshotExtractorApp:
             norm_cx = cx / proc_w
             norm_cy = cy / proc_h
 
-            # 排除紧贴顶部/底部的工具栏区域
-            if norm_cy < 0.18 or norm_cy > 0.85:
+            if norm_cy < 0.15 or norm_cy > 0.88:
                 continue
 
-            # 区域内部真实内容评分
             roi_sat = sat[y:y + h, x:x + w]
             roi_grad = grad[y:y + h, x:x + w]
             fill_ratio = cv2.contourArea(cnt) / float(max(area, 1))
@@ -313,8 +366,6 @@ class ScreenshotExtractorApp:
             color_score = float(np.mean(roi_sat)) / 255.0
             texture_score = float(np.mean(roi_grad)) / 80.0
             center_score = 1.0 - min(1.0, ((norm_cx - 0.5) ** 2 + (norm_cy - 0.5) ** 2) ** 0.5 * 2.2)
-
-            # 偏向宽幅横向主图，且面积适中偏大
             size_score = min(area_ratio / 0.55, 1.0)
 
             score = (
@@ -330,21 +381,22 @@ class ScreenshotExtractorApp:
                 best = (x, y, w, h)
 
         if best is None:
-            # 兜底：取画面中心 80% x 55% 区域（针对固定版式截图）
-            x = int(W * 0.08)
-            y = int(H * 0.24)
-            w = int(W * 0.84)
-            h = int(H * 0.52)
-            return cls.refine_box(img, x, y, w, h)
+            x = int(W * 0.07)
+            y = int(H * 0.20)
+            w = int(W * 0.86)
+            h = int(H * 0.60)
+        else:
+            x, y, w, h = best
+            x = int(x / scale)
+            y = int(y / scale)
+            w = int(w / scale)
+            h = int(h / scale)
 
-        x, y, w, h = best
-        # 映射回原图
-        ox = int(x / scale)
-        oy = int(y / scale)
-        ow = int(w / scale)
-        oh = int(h / scale)
-
-        return cls.refine_box(img, ox, oy, ow, oh)
+        # 先做上下/整体边缘吸附
+        x, y, w, h = cls.refine_box(img, x, y, w, h)
+        # 再从中心向左右扫描，彻底剥离浅灰侧边和箭头
+        x, y, w, h = cls.scan_horizontal_photo_bounds(img, x, y, w, h)
+        return x, y, w, h
 
     def start_process(self):
         if self.is_running:
@@ -388,7 +440,6 @@ class ScreenshotExtractorApp:
                 self.msg_queue.put(("log", f"[{idx}/{total}] 成功: {os.path.basename(path)} -> {w}x{h}"))
                 self.msg_queue.put(("progress", total, idx))
 
-                # 预览最后一张
                 rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
                 pil = Image.fromarray(rgb)
                 self.msg_queue.put(("preview", pil))
