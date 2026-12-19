@@ -1,10 +1,13 @@
 import os
 import json
+import time
+import ctypes
+import datetime
 import cv2
 import numpy as np
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from PIL import Image, ImageTk
+from PIL import Image, ImageGrab, ImageTk
 import threading
 import queue
 
@@ -13,6 +16,12 @@ try:
     HAS_DND = True
 except Exception:
     HAS_DND = False
+
+try:
+    import winsound
+    HAS_SOUND = True
+except Exception:
+    HAS_SOUND = False
 
 
 FORMAT_OPTIONS = [
@@ -25,8 +34,8 @@ FORMAT_OPTIONS = [
 class ScreenshotExtractorApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("截图内嵌图自动提取工具（轻量批量版）")
-        self.root.geometry("1120x740")
+        self.root.title("截图内嵌图自动提取工具（轻量批量 + 剪贴板自动提取）")
+        self.root.geometry("1160x760")
 
         self.input_files = []
         self.msg_queue = queue.Queue()
@@ -39,10 +48,18 @@ class ScreenshotExtractorApp:
         self.output_dir = tk.StringVar(value=self.config.get("output_dir", ""))
         self.format_var = tk.StringVar(value=self.config.get("format", FORMAT_OPTIONS[0]))
         self.quality_var = tk.StringVar(value=str(self.config.get("quality", 95)))
+        self.auto_watch_var = tk.BooleanVar(value=bool(self.config.get("auto_watch", True)))
+
+        self.watch_enabled = bool(self.config.get("auto_watch", True))
+        self.last_clip_seq = self.get_clipboard_seq()
+        self.watcher_started = False
 
         self.setup_ui()
         self.setup_dnd()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
         self.root.after(100, self.poll_queue)
+        self.start_clipboard_watcher()
 
     @staticmethod
     def get_config_path():
@@ -65,6 +82,7 @@ class ScreenshotExtractorApp:
             "output_dir": self.output_dir.get().strip(),
             "format": self.format_var.get(),
             "quality": self.quality_var.get(),
+            "auto_watch": bool(self.auto_watch_var.get()),
         }
         try:
             with open(self.config_path, "w", encoding="utf-8") as f:
@@ -82,13 +100,14 @@ class ScreenshotExtractorApp:
         ttk.Button(row1, text="选择图片", command=self.select_images).pack(side=tk.LEFT, padx=4)
         ttk.Button(row1, text="选择文件夹", command=self.select_folder).pack(side=tk.LEFT, padx=4)
         ttk.Button(row1, text="选择输出目录", command=self.select_output).pack(side=tk.LEFT, padx=4)
+        ttk.Button(row1, text="处理剪贴板 (Ctrl+V)", command=self.process_clipboard_now).pack(side=tk.LEFT, padx=4)
 
         self.btn_run = ttk.Button(row1, text="开始批量提取", command=self.start_process)
-        self.btn_run.pack(side=tk.LEFT, padx=12)
+        self.btn_run.pack(side=tk.LEFT, padx=10)
 
-        ttk.Label(row1, text="输出目录:").pack(side=tk.LEFT, padx=(15, 2))
-        ttk.Entry(row1, textvariable=self.output_dir, width=40).pack(side=tk.LEFT, padx=2)
-        ttk.Label(row1, text="（自动记住上次目录；留空则存到原图旁“提取结果”）", foreground="#666").pack(side=tk.LEFT)
+        ttk.Label(row1, text="输出目录:").pack(side=tk.LEFT, padx=(10, 2))
+        ttk.Entry(row1, textvariable=self.output_dir, width=34).pack(side=tk.LEFT, padx=2)
+        ttk.Label(row1, text="（自动记住；留空时：批量存原图旁“提取结果”，剪贴板存桌面“提取结果”）", foreground="#666").pack(side=tk.LEFT)
 
         row2 = ttk.Frame(top)
         row2.pack(fill=tk.X)
@@ -101,15 +120,30 @@ class ScreenshotExtractorApp:
             state="readonly",
             width=26
         )
-        fmt_box.pack(side=tk.LEFT, padx=(0, 16))
+        fmt_box.pack(side=tk.LEFT, padx=(0, 14))
+        fmt_box.bind("<<ComboboxSelected>>", lambda e: self.save_config())
 
         ttk.Label(row2, text="质量 (1-100):").pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Spinbox(row2, from_=1, to=100, textvariable=self.quality_var, width=6).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Label(row2, text="PNG 为无损压缩，忽略质量值；JPG/WebP 推荐 95", foreground="#666").pack(side=tk.LEFT)
+        q_spin = ttk.Spinbox(row2, from_=1, to=100, textvariable=self.quality_var, width=6)
+        q_spin.pack(side=tk.LEFT, padx=(0, 14))
+        q_spin.bind("<FocusOut>", lambda e: self.save_config())
+
+        watch_chk = ttk.Checkbutton(
+            row2,
+            text="自动监听剪贴板（Alt+PrintScreen 后自动提取保存）",
+            variable=self.auto_watch_var,
+            command=self.on_toggle_watch
+        )
+        watch_chk.pack(side=tk.LEFT, padx=(0, 10))
+
+        self.watch_status_var = tk.StringVar(
+            value="监听中：等待截图..." if self.watch_enabled else "剪贴板监听已关闭"
+        )
+        ttk.Label(row2, textvariable=self.watch_status_var, foreground="#0b8a2c" if self.watch_enabled else "#888").pack(side=tk.LEFT)
 
         tips = ttk.Label(
             self.root,
-            text="支持把图片或整个文件夹拖进窗口 | 可从列表移除指定文件 | 自动识别中间唯一主图并裁剪",
+            text="支持拖入图片/文件夹 | 可从列表移除指定文件 | Alt+PrintScreen 截图后自动从剪贴板提取",
             padding=(10, 4),
             foreground="#0b61a4"
         )
@@ -155,9 +189,153 @@ class ScreenshotExtractorApp:
         self.status_var = tk.StringVar(value="就绪")
         ttk.Label(bottom, textvariable=self.status_var).pack(side=tk.RIGHT)
 
+        self.root.bind("<Control-v>", self.on_ctrl_v)
+        self.root.bind("<Control-V>", self.on_ctrl_v)
+
+    def on_ctrl_v(self, event):
+        widget = self.root.focus_get()
+        if widget and isinstance(widget, (tk.Entry, ttk.Entry, tk.Text)):
+            return
+        self.process_clipboard_now()
+
     def setup_dnd(self):
         if HAS_DND:
             windnd.hook_dropfiles(self.root, func=self.on_drop)
+
+    def on_toggle_watch(self):
+        self.watch_enabled = bool(self.auto_watch_var.get())
+        if self.watch_enabled:
+            self.watch_status_var.set("监听中：等待截图...")
+        else:
+            self.watch_status_var.set("剪贴板监听已关闭")
+        self.save_config()
+        self.log("剪贴板自动监听: " + ("开启" if self.watch_enabled else "关闭"))
+
+    @staticmethod
+    def get_clipboard_seq():
+        try:
+            return int(ctypes.windll.user32.GetClipboardSequenceNumber())
+        except Exception:
+            return 0
+
+    def start_clipboard_watcher(self):
+        if self.watcher_started:
+            return
+        self.watcher_started = True
+        t = threading.Thread(target=self.clipboard_watch_loop, daemon=True)
+        t.start()
+
+    def clipboard_watch_loop(self):
+        while True:
+            try:
+                if not self.watch_enabled:
+                    time.sleep(0.35)
+                    self.last_clip_seq = self.get_clipboard_seq()
+                    continue
+
+                seq = self.get_clipboard_seq()
+                if seq == self.last_clip_seq or seq == 0:
+                    time.sleep(0.25)
+                    continue
+
+                self.last_clip_seq = seq
+                # 给 Windows 一点时间把截图写入剪贴板
+                time.sleep(0.18)
+
+                clip = ImageGrab.grabclipboard()
+                if not isinstance(clip, Image.Image):
+                    continue
+                if clip.width < 160 or clip.height < 120:
+                    continue
+
+                self.handle_clipboard_image(clip, is_auto=True)
+            except Exception:
+                time.sleep(0.4)
+
+    def process_clipboard_now(self):
+        try:
+            clip = ImageGrab.grabclipboard()
+            if not isinstance(clip, Image.Image):
+                messagebox.showinfo("提示", "当前剪贴板里没有图片，请先截图或复制图片。")
+                return
+            self.last_clip_seq = self.get_clipboard_seq()
+            self.handle_clipboard_image(clip, is_auto=False)
+        except Exception as e:
+            messagebox.showerror("错误", f"读取剪贴板失败: {e}")
+
+    def resolve_clipboard_output_dir(self):
+        base_out = self.output_dir.get().strip()
+        if base_out:
+            return base_out
+        desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+        if not os.path.isdir(desktop):
+            desktop = os.path.join(os.path.expanduser("~"), "Pictures")
+        return os.path.join(desktop, "提取结果")
+
+    def handle_clipboard_image(self, pil_img, is_auto=False):
+        if self.is_running:
+            return
+        self.is_running = True
+        threading.Thread(
+            target=self._process_clipboard_worker,
+            args=(pil_img, is_auto),
+            daemon=True
+        ).start()
+
+    def _process_clipboard_worker(self, pil_img, is_auto=False):
+        try:
+            cv_img = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
+            x, y, w, h = self.extract_main_embedded(cv_img)
+            crop = cv_img[y:y + h, x:x + w].copy()
+
+            base_out = self.output_dir.get().strip()
+            if base_out:
+                out_dir = base_out
+            else:
+                desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+                if not os.path.isdir(desktop):
+                    desktop = os.path.join(os.path.expanduser("~"), "Pictures")
+                out_dir = os.path.join(desktop, "提取结果")
+
+            os.makedirs(out_dir, exist_ok=True)
+
+            fmt_label = self.format_var.get()
+            fmt_map = {
+                "WebP (推荐·体积小画质高)": ("webp", "WEBP"),
+                "JPG (高质量兼容)": ("jpg", "JPEG"),
+                "PNG (无损)": ("png", "PNG"),
+            }
+            ext, _ = fmt_map.get(fmt_label, ("webp", "WEBP"))
+
+            try:
+                quality = int(str(self.quality_var.get()).strip())
+                quality = max(1, min(100, quality))
+            except Exception:
+                quality = 95
+
+            now = datetime.datetime.now()
+            fname = f"截图提取_{now.strftime('%Y%m%d_%H%M%S_%f')[:-3]}.{ext}"
+            out_path = os.path.join(out_dir, fname)
+
+            rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+            out_pil = Image.fromarray(rgb)
+            self.save_with_quality(out_pil, out_path, fmt_label, quality)
+
+            size_kb = os.path.getsize(out_path) / 1024.0
+            mode_txt = "自动剪贴板" if is_auto else "手动剪贴板"
+            self.msg_queue.put(("log", f"[{mode_txt}] 成功: {fname} -> {w}x{h} | {ext.upper()} | {size_kb:.1f} KB"))
+            self.msg_queue.put(("preview", out_pil))
+            self.msg_queue.put(("status", f"已完成剪贴板提取: {fname} ({size_kb:.1f} KB)"))
+
+            if HAS_SOUND:
+                try:
+                    winsound.MessageBeep(winsound.MB_OK)
+                except Exception:
+                    pass
+        except Exception as e:
+            self.msg_queue.put(("log", f"[剪贴板错误] {e}"))
+        finally:
+            self.is_running = False
 
     def on_drop(self, files):
         paths = [f.decode("gbk", errors="ignore") if isinstance(f, bytes) else str(f) for f in files]
@@ -505,11 +683,10 @@ class ScreenshotExtractorApp:
                 progressive=True,
                 subsampling=0
             )
-        else:  # WebP
+        else:
             try:
                 pil_img.save(out_path, format="WEBP", quality=quality, method=6)
             except Exception:
-                # 极端情况下回退到 OpenCV 编码
                 bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
                 ok, buf = cv2.imencode(".webp", bgr, [int(cv2.IMWRITE_WEBP_QUALITY), quality])
                 if not ok:
@@ -524,7 +701,6 @@ class ScreenshotExtractorApp:
             return
 
         self.save_config()
-
         self.is_running = True
         self.btn_run.configure(state=tk.DISABLED)
         threading.Thread(target=self.worker, daemon=True).start()
@@ -542,7 +718,7 @@ class ScreenshotExtractorApp:
             "JPG (高质量兼容)": ("jpg", "JPEG"),
             "PNG (无损)": ("png", "PNG"),
         }
-        ext, pil_fmt = fmt_map.get(fmt_label, ("webp", "WEBP"))
+        ext, _ = fmt_map.get(fmt_label, ("webp", "WEBP"))
 
         try:
             quality = int(str(self.quality_var.get()).strip())
@@ -587,6 +763,10 @@ class ScreenshotExtractorApp:
                 self.msg_queue.put(("log", f"[错误] {os.path.basename(path)}: {e}"))
 
         self.msg_queue.put(("done", f"批量完成：成功 {success}/{total} 张"))
+
+    def on_close(self):
+        self.save_config()
+        self.root.destroy()
 
 
 if __name__ == "__main__":
