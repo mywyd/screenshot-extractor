@@ -1,4 +1,5 @@
 import os
+import json
 import cv2
 import numpy as np
 import tkinter as tk
@@ -14,41 +15,102 @@ except Exception:
     HAS_DND = False
 
 
+FORMAT_OPTIONS = [
+    "WebP (推荐·体积小画质高)",
+    "JPG (高质量兼容)",
+    "PNG (无损)"
+]
+
+
 class ScreenshotExtractorApp:
     def __init__(self, root):
         self.root = root
         self.root.title("截图内嵌图自动提取工具（轻量批量版）")
-        self.root.geometry("1060x720")
+        self.root.geometry("1120x740")
 
         self.input_files = []
-        self.output_dir = tk.StringVar(value="")
         self.msg_queue = queue.Queue()
         self.preview_img = None
         self.is_running = False
+
+        self.config_path = self.get_config_path()
+        self.config = self.load_config()
+
+        self.output_dir = tk.StringVar(value=self.config.get("output_dir", ""))
+        self.format_var = tk.StringVar(value=self.config.get("format", FORMAT_OPTIONS[0]))
+        self.quality_var = tk.StringVar(value=str(self.config.get("quality", 95)))
 
         self.setup_ui()
         self.setup_dnd()
         self.root.after(100, self.poll_queue)
 
+    @staticmethod
+    def get_config_path():
+        base = os.getenv("APPDATA") or os.path.expanduser("~")
+        cfg_dir = os.path.join(base, "ScreenshotExtractor")
+        os.makedirs(cfg_dir, exist_ok=True)
+        return os.path.join(cfg_dir, "config.json")
+
+    def load_config(self):
+        try:
+            if os.path.isfile(self.config_path):
+                with open(self.config_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+        except Exception:
+            pass
+        return {}
+
+    def save_config(self):
+        data = {
+            "output_dir": self.output_dir.get().strip(),
+            "format": self.format_var.get(),
+            "quality": self.quality_var.get(),
+        }
+        try:
+            with open(self.config_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
     def setup_ui(self):
         top = ttk.Frame(self.root, padding=10)
         top.pack(fill=tk.X)
 
-        ttk.Button(top, text="选择图片", command=self.select_images).pack(side=tk.LEFT, padx=4)
-        ttk.Button(top, text="选择文件夹", command=self.select_folder).pack(side=tk.LEFT, padx=4)
-        ttk.Button(top, text="选择输出目录", command=self.select_output).pack(side=tk.LEFT, padx=4)
+        row1 = ttk.Frame(top)
+        row1.pack(fill=tk.X, pady=(0, 6))
 
-        self.btn_run = ttk.Button(top, text="开始批量提取", command=self.start_process)
-        self.btn_run.pack(side=tk.LEFT, padx=10)
+        ttk.Button(row1, text="选择图片", command=self.select_images).pack(side=tk.LEFT, padx=4)
+        ttk.Button(row1, text="选择文件夹", command=self.select_folder).pack(side=tk.LEFT, padx=4)
+        ttk.Button(row1, text="选择输出目录", command=self.select_output).pack(side=tk.LEFT, padx=4)
 
-        ttk.Label(top, text="输出目录:").pack(side=tk.LEFT, padx=(15, 2))
-        ttk.Entry(top, textvariable=self.output_dir, width=38).pack(side=tk.LEFT, padx=2)
-        ttk.Label(top, text="（留空则保存到原图同目录的“提取结果”文件夹）", foreground="#666").pack(side=tk.LEFT)
+        self.btn_run = ttk.Button(row1, text="开始批量提取", command=self.start_process)
+        self.btn_run.pack(side=tk.LEFT, padx=12)
+
+        ttk.Label(row1, text="输出目录:").pack(side=tk.LEFT, padx=(15, 2))
+        ttk.Entry(row1, textvariable=self.output_dir, width=40).pack(side=tk.LEFT, padx=2)
+        ttk.Label(row1, text="（自动记住上次目录；留空则存到原图旁“提取结果”）", foreground="#666").pack(side=tk.LEFT)
+
+        row2 = ttk.Frame(top)
+        row2.pack(fill=tk.X)
+
+        ttk.Label(row2, text="输出格式:").pack(side=tk.LEFT, padx=(0, 4))
+        fmt_box = ttk.Combobox(
+            row2,
+            textvariable=self.format_var,
+            values=FORMAT_OPTIONS,
+            state="readonly",
+            width=26
+        )
+        fmt_box.pack(side=tk.LEFT, padx=(0, 16))
+
+        ttk.Label(row2, text="质量 (1-100):").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Spinbox(row2, from_=1, to=100, textvariable=self.quality_var, width=6).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Label(row2, text="PNG 为无损压缩，忽略质量值；JPG/WebP 推荐 95", foreground="#666").pack(side=tk.LEFT)
 
         tips = ttk.Label(
             self.root,
-            text="支持直接把图片或整个文件夹拖进窗口 | 自动识别中间唯一主图并裁剪 | 保持原文件名输出",
-            padding=(10, 2),
+            text="支持把图片或整个文件夹拖进窗口 | 可从列表移除指定文件 | 自动识别中间唯一主图并裁剪",
+            padding=(10, 4),
             foreground="#0b61a4"
         )
         tips.pack(fill=tk.X)
@@ -58,11 +120,23 @@ class ScreenshotExtractorApp:
 
         left = ttk.LabelFrame(mid, text="处理队列 / 日志")
         mid.add(left, weight=2)
-        self.listbox = tk.Listbox(left, height=18)
-        self.listbox.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+
+        list_toolbar = ttk.Frame(left)
+        list_toolbar.pack(fill=tk.X, padx=5, pady=(5, 2))
+        ttk.Button(list_toolbar, text="移除选中", command=self.remove_selected).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(list_toolbar, text="清空列表", command=self.clear_files).pack(side=tk.LEFT)
+
+        list_frame = ttk.Frame(left)
+        list_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=2)
+        self.listbox = tk.Listbox(list_frame, height=16, selectmode=tk.EXTENDED)
+        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        lb_scroll = ttk.Scrollbar(list_frame, command=self.listbox.yview)
+        lb_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.listbox.configure(yscrollcommand=lb_scroll.set)
+        self.listbox.bind("<Delete>", lambda e: self.remove_selected())
 
         log_frame = ttk.Frame(left)
-        log_frame.pack(fill=tk.X, padx=5, pady=(0, 5))
+        log_frame.pack(fill=tk.X, padx=5, pady=(4, 5))
         self.log_text = tk.Text(log_frame, height=8, state=tk.DISABLED)
         self.log_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
         scroll = ttk.Scrollbar(log_frame, command=self.log_text.yview)
@@ -106,6 +180,24 @@ class ScreenshotExtractorApp:
             self.input_files.append(path)
             self.listbox.insert(tk.END, os.path.basename(path))
 
+    def remove_selected(self):
+        sel = list(self.listbox.curselection())
+        if not sel:
+            return
+        for idx in sorted(sel, reverse=True):
+            self.listbox.delete(idx)
+            if 0 <= idx < len(self.input_files):
+                del self.input_files[idx]
+        self.log(f"已移除 {len(sel)} 个文件")
+
+    def clear_files(self):
+        if not self.input_files:
+            return
+        count = len(self.input_files)
+        self.listbox.delete(0, tk.END)
+        self.input_files.clear()
+        self.log(f"已清空 {count} 个待处理文件")
+
     def select_images(self):
         files = filedialog.askopenfilenames(
             filetypes=[("Images", "*.png *.jpg *.jpeg *.bmp *.webp")]
@@ -125,9 +217,11 @@ class ScreenshotExtractorApp:
         self.log(f"已添加文件夹: {folder}")
 
     def select_output(self):
-        folder = filedialog.askdirectory()
+        folder = filedialog.askdirectory(initialdir=self.output_dir.get().strip() or None)
         if folder:
             self.output_dir.set(folder)
+            self.save_config()
+            self.log(f"输出目录已更新并保存: {folder}")
 
     def log(self, text):
         self.log_text.configure(state=tk.NORMAL)
@@ -170,13 +264,6 @@ class ScreenshotExtractorApp:
     def imread_unicode(path):
         data = np.fromfile(path, dtype=np.uint8)
         return cv2.imdecode(data, cv2.IMREAD_COLOR)
-
-    @staticmethod
-    def imwrite_unicode(path, img):
-        ext = os.path.splitext(path)[1]
-        ok, buf = cv2.imencode(ext, img)
-        if ok:
-            buf.tofile(path)
 
     @staticmethod
     def refine_box(img, x, y, w, h):
@@ -233,12 +320,6 @@ class ScreenshotExtractorApp:
 
     @classmethod
     def scan_horizontal_photo_bounds(cls, img, x, y, w, h):
-        """
-        精准去除左右灰边/阴影：
-        1. 放宽灰色背景阈值，把半透明遮罩和阴影都判为背景；
-        2. 从中心向左右扫描进入背景后，吸附到附近最强竖直边缘；
-        3. 向内再缩进 3px，切净抗锯齿毛边。
-        """
         H, W = img.shape[:2]
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -250,7 +331,6 @@ class ScreenshotExtractorApp:
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
-        # 放宽 val 阈值，兼容被遮罩压暗的灰底和边缘阴影
         gray_bg = (sat < 35) & (val > 105) & (grad < 28)
         fg = (~gray_bg).astype(np.float32)
 
@@ -270,7 +350,6 @@ class ScreenshotExtractorApp:
         threshold = 0.45
         min_low_run = 4
 
-        # 向左扫描
         left = x
         low_run = 0
         found_left = False
@@ -293,7 +372,6 @@ class ScreenshotExtractorApp:
         if not found_left:
             left = max(0, x)
 
-        # 向右扫描
         right = x + w - 1
         low_run = 0
         found_right = False
@@ -414,12 +492,39 @@ class ScreenshotExtractorApp:
         x, y, w, h = cls.scan_horizontal_photo_bounds(img, x, y, w, h)
         return x, y, w, h
 
+    @staticmethod
+    def save_with_quality(pil_img, out_path, fmt_label, quality):
+        if fmt_label == "PNG (无损)":
+            pil_img.save(out_path, format="PNG", optimize=True, compress_level=9)
+        elif fmt_label == "JPG (高质量兼容)":
+            pil_img.save(
+                out_path,
+                format="JPEG",
+                quality=quality,
+                optimize=True,
+                progressive=True,
+                subsampling=0
+            )
+        else:  # WebP
+            try:
+                pil_img.save(out_path, format="WEBP", quality=quality, method=6)
+            except Exception:
+                # 极端情况下回退到 OpenCV 编码
+                bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+                ok, buf = cv2.imencode(".webp", bgr, [int(cv2.IMWRITE_WEBP_QUALITY), quality])
+                if not ok:
+                    raise
+                buf.tofile(out_path)
+
     def start_process(self):
         if self.is_running:
             return
         if not self.input_files:
             messagebox.showwarning("提示", "请先添加图片或拖入文件夹")
             return
+
+        self.save_config()
+
         self.is_running = True
         self.btn_run.configure(state=tk.DISABLED)
         threading.Thread(target=self.worker, daemon=True).start()
@@ -430,6 +535,21 @@ class ScreenshotExtractorApp:
         self.msg_queue.put(("progress", total, 0))
 
         base_out = self.output_dir.get().strip()
+        fmt_label = self.format_var.get()
+
+        fmt_map = {
+            "WebP (推荐·体积小画质高)": ("webp", "WEBP"),
+            "JPG (高质量兼容)": ("jpg", "JPEG"),
+            "PNG (无损)": ("png", "PNG"),
+        }
+        ext, pil_fmt = fmt_map.get(fmt_label, ("webp", "WEBP"))
+
+        try:
+            quality = int(str(self.quality_var.get()).strip())
+            quality = max(1, min(100, quality))
+        except Exception:
+            quality = 95
+
         success = 0
 
         for idx, path in enumerate(files, 1):
@@ -449,15 +569,18 @@ class ScreenshotExtractorApp:
 
                 os.makedirs(out_dir, exist_ok=True)
                 name = os.path.splitext(os.path.basename(path))[0]
-                out_path = os.path.join(out_dir, f"{name}_提取.png")
-                self.imwrite_unicode(out_path, crop)
-
-                success += 1
-                self.msg_queue.put(("log", f"[{idx}/{total}] 成功: {os.path.basename(path)} -> {w}x{h}"))
-                self.msg_queue.put(("progress", total, idx))
+                out_path = os.path.join(out_dir, f"{name}_提取.{ext}")
 
                 rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
                 pil = Image.fromarray(rgb)
+                self.save_with_quality(pil, out_path, fmt_label, quality)
+
+                size_kb = os.path.getsize(out_path) / 1024.0
+                success += 1
+                self.msg_queue.put(
+                    ("log", f"[{idx}/{total}] 成功: {os.path.basename(path)} -> {w}x{h} | {ext.upper()} | {size_kb:.1f} KB")
+                )
+                self.msg_queue.put(("progress", total, idx))
                 self.msg_queue.put(("preview", pil))
 
             except Exception as e:
