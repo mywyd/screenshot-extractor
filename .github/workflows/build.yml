@@ -20,7 +20,6 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-          # 去掉了 cache: "pip"，避免因缺少 requirements.txt 报错
 
       - name: Install dependencies
         shell: pwsh
@@ -28,17 +27,14 @@ jobs:
           $env:PYTHONUTF8 = "1"
           $env:PYTHONIOENCODING = "utf-8"
           python -m pip install --upgrade pip
-          pip install opencv-python pillow numpy windnd pyinstaller
+          pip install "opencv-python==4.5.5.62" "numpy==1.26.4" pillow windnd pyinstaller
 
       - name: Build single-file EXE
         shell: pwsh
         run: |
           $env:PYTHONUTF8 = "1"
           $env:PYTHONIOENCODING = "utf-8"
-          pyinstaller --noconfirm --clean --onefile --windowed `
-            --name "ScreenshotExtractor" `
-            --hidden-import windnd `
-            extract_tool.py
+          pyinstaller --noconfirm --clean --onefile --windowed --name "ScreenshotExtractor" --collect-all cv2 --hidden-import windnd extract_tool.py
           Write-Host "===== dist 目录内容 ====="
           Get-ChildItem dist
 
