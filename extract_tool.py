@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # 作者：李 明
 # 日期：2026-12-19
-# 用途：自动裁剪截图中的内嵌主图，支持批量处理与剪贴板监听
+# 用途：截图内嵌主图/文档自动提取工具
 
 import os
 import json
@@ -154,11 +154,12 @@ class ScreenshotExtractorApp:
         self.watch_status_var = tk.StringVar(
             value="监听中：等待截图..." if self.watch_enabled else "剪贴板监听已关闭"
         )
-        ttk.Label(
+        self.watch_status_label = ttk.Label(
             row3,
             textvariable=self.watch_status_var,
             foreground="#0b8a2c" if self.watch_enabled else "#888"
-        ).pack(side=tk.LEFT)
+        )
+        self.watch_status_label.pack(side=tk.LEFT)
 
         tips = ttk.Label(
             self.root,
@@ -219,8 +220,7 @@ class ScreenshotExtractorApp:
             "截图内嵌图自动提取工具\n\n"
             "作者：李 明\n"
             "日期：2026年12月19日\n\n"
-            "功能：自动提取截图中的内嵌主图，支持批量处理、拖拽导入、"
-            "剪贴板自动监听与多格式压缩导出。"
+            "支持照片与白底文档截图的内嵌区域提取，支持批量、拖拽、剪贴板监听与多格式导出。"
         )
 
     def on_ctrl_v(self, event):
@@ -237,16 +237,12 @@ class ScreenshotExtractorApp:
         self.watch_enabled = bool(self.auto_watch_var.get())
         if self.watch_enabled:
             self.watch_status_var.set("监听中：等待截图...")
-            self.watch_status_var_color("#0b8a2c")
+            self.watch_status_label.configure(foreground="#0b8a2c")
         else:
             self.watch_status_var.set("剪贴板监听已关闭")
-            self.watch_status_var_color("#888")
+            self.watch_status_label.configure(foreground="#888")
         self.save_config()
         self.log("剪贴板自动监听: " + ("开启" if self.watch_enabled else "关闭"))
-
-    def watch_status_var_color(self, color):
-        for child in self.root.winfo_children():
-            pass  # 颜色由下次启动/状态刷新控制，避免额外遍历
 
     @staticmethod
     def get_clipboard_seq():
@@ -523,6 +519,84 @@ class ScreenshotExtractorApp:
         return x, y, w, h
 
     @classmethod
+    def scan_vertical_photo_bounds(cls, img, x, y, w, h):
+        H, W = img.shape[:2]
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+        gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+        gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+        grad = np.sqrt(gx * gx + gy * gy)
+
+        sat = hsv[:, :, 1].astype(np.float32)
+        val = hsv[:, :, 2].astype(np.float32)
+
+        x1 = max(0, x + int(w * 0.08))
+        x2 = min(W, x + w - int(w * 0.08))
+        if x2 <= x1:
+            x1, x2 = max(0, x), min(W, x + w)
+
+        sat_roi = sat[:, x1:x2]
+        val_roi = val[:, x1:x2]
+        grad_roi = grad[:, x1:x2]
+        gy_roi = gy[:, x1:x2]
+
+        is_gray = (sat_roi < 35) & (val_roi > 115) & (val_roi <= 228) & (grad_roi < 30)
+        bg_ratio = is_gray.mean(axis=1)
+        is_bg_row = bg_ratio > 0.72
+        row_gy = gy_roi.mean(axis=1)
+
+        def find_bg_boundary(start_idx, step, limit_idx, need=4):
+            run = 0
+            idx = start_idx
+            while idx != limit_idx:
+                if is_bg_row[idx]:
+                    run += 1
+                    if run >= need:
+                        return idx - (run - 1) * step
+                else:
+                    run = 0
+                idx += step
+            return None
+
+        new_y = y
+        new_bottom = y + h
+
+        top_limit = max(0, y - int(H * 0.35))
+        b_up = find_bg_boundary(y, -1, top_limit, need=4)
+        if b_up is not None:
+            s1 = max(0, b_up - 4)
+            s2 = min(H, b_up + 5)
+            if s2 > s1:
+                peak = s1 + int(np.argmax(row_gy[s1:s2]))
+                if row_gy[peak] > 8:
+                    new_y = min(H - 1, peak + 1)
+                else:
+                    new_y = min(H - 1, b_up + 1)
+            else:
+                new_y = min(H - 1, b_up + 1)
+
+        bottom_start = y + h - 1
+        bottom_limit = min(H - 1, y + h + int(H * 0.25))
+        b_down = find_bg_boundary(bottom_start, 1, bottom_limit, need=4)
+        if b_down is not None:
+            s1 = max(0, b_down - 4)
+            s2 = min(H, b_down + 5)
+            if s2 > s1:
+                peak = s1 + int(np.argmax(row_gy[s1:s2]))
+                if row_gy[peak] > 8:
+                    new_bottom = max(0, peak)
+                else:
+                    new_bottom = max(0, b_down)
+            else:
+                new_bottom = max(0, b_down)
+
+        if new_bottom - new_y < H * 0.2:
+            return x, y, w, h
+
+        return x, new_y, w, new_bottom - new_y
+
+    @classmethod
     def scan_horizontal_photo_bounds(cls, img, x, y, w, h):
         H, W = img.shape[:2]
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
@@ -535,7 +609,7 @@ class ScreenshotExtractorApp:
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
-        gray_bg = (sat < 35) & (val > 105) & (grad < 28)
+        gray_bg = (sat < 35) & (val > 115) & (val <= 228) & (grad < 28)
         fg = (~gray_bg).astype(np.float32)
 
         y1 = max(0, y + int(h * 0.08))
@@ -546,7 +620,6 @@ class ScreenshotExtractorApp:
         col_fg = fg[y1:y2, :].mean(axis=0)
         kernel = np.ones(5, dtype=np.float32) / 5.0
         col_smooth = np.convolve(col_fg, kernel, mode="same")
-
         col_gx = gx[y1:y2, :].mean(axis=0)
 
         cx = int(x + w / 2)
@@ -623,7 +696,8 @@ class ScreenshotExtractorApp:
         gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
         grad = np.sqrt(gx ** 2 + gy ** 2)
 
-        fg = (sat > 35) | (val < 145) | (grad > 28)
+        # 包含彩色/暗部/强纹理以及纯白页面或亮天空
+        fg = (sat > 32) | (val < 150) | (grad > 26) | (val > 228)
         fg_u8 = fg.astype(np.uint8) * 255
 
         k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
@@ -644,11 +718,11 @@ class ScreenshotExtractorApp:
             area_ratio = area / float(total_area)
             aspect = w / float(max(h, 1))
 
-            if area_ratio < 0.08 or area_ratio > 0.90:
+            if area_ratio < 0.08 or area_ratio > 0.92:
                 continue
             if w < proc_w * 0.22 or h < proc_h * 0.12:
                 continue
-            if aspect < 0.45 or aspect > 4.2:
+            if aspect < 0.40 or aspect > 4.5:
                 continue
 
             cx = x + w / 2.0
@@ -656,7 +730,7 @@ class ScreenshotExtractorApp:
             norm_cx = cx / proc_w
             norm_cy = cy / proc_h
 
-            if norm_cy < 0.15 or norm_cy > 0.88:
+            if norm_cy < 0.12 or norm_cy > 0.90:
                 continue
 
             roi_sat = sat[y:y + h, x:x + w]
@@ -667,13 +741,14 @@ class ScreenshotExtractorApp:
             texture_score = float(np.mean(roi_grad)) / 80.0
             center_score = 1.0 - min(1.0, ((norm_cx - 0.5) ** 2 + (norm_cy - 0.5) ** 2) ** 0.5 * 2.2)
             size_score = min(area_ratio / 0.55, 1.0)
+            rect_score = min(fill_ratio, 1.0)
 
             score = (
-                0.35 * color_score +
-                0.30 * min(texture_score, 1.2) +
-                0.15 * center_score +
-                0.12 * size_score +
-                0.08 * min(fill_ratio, 1.0)
+                0.28 * color_score +
+                0.24 * min(texture_score, 1.2) +
+                0.16 * center_score +
+                0.22 * size_score +
+                0.10 * rect_score
             )
 
             if score > best_score:
@@ -682,9 +757,9 @@ class ScreenshotExtractorApp:
 
         if best is None:
             x = int(W * 0.07)
-            y = int(H * 0.20)
+            y = int(H * 0.15)
             w = int(W * 0.86)
-            h = int(H * 0.60)
+            h = int(H * 0.70)
         else:
             x, y, w, h = best
             x = int(x / scale)
@@ -693,6 +768,7 @@ class ScreenshotExtractorApp:
             h = int(h / scale)
 
         x, y, w, h = cls.refine_box(img, x, y, w, h)
+        x, y, w, h = cls.scan_vertical_photo_bounds(img, x, y, w, h)
         x, y, w, h = cls.scan_horizontal_photo_bounds(img, x, y, w, h)
         return x, y, w, h
 
