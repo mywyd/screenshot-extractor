@@ -4,6 +4,7 @@
 # 用途：截图内嵌主图/文档自动提取工具
 
 import os
+import sys
 import json
 import time
 import ctypes
@@ -42,15 +43,22 @@ FORMAT_MAP = {
 }
 
 
+def resource_path(rel_path):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel_path)
+
+
 class ScreenshotExtractorApp:
     def __init__(self, root):
         self.root = root
         self.root.title("截图内嵌图自动提取工具")
+        self.set_window_icon()
         self.root.geometry("1220x760")
 
         self.input_files = []
         self.msg_queue = queue.Queue()
         self.preview_img = None
+        self._icon_img = None
         self.is_running = False
 
         self.config_path = self.get_config_path()
@@ -71,6 +79,22 @@ class ScreenshotExtractorApp:
 
         self.root.after(100, self.poll_queue)
         self.start_clipboard_watcher()
+
+    def set_window_icon(self):
+        try:
+            ico = resource_path("app.ico")
+            if os.path.isfile(ico):
+                self.root.iconbitmap(ico)
+                return
+        except Exception:
+            pass
+        try:
+            png = resource_path("app.png")
+            if os.path.isfile(png):
+                self._icon_img = ImageTk.PhotoImage(Image.open(png))
+                self.root.iconphoto(True, self._icon_img)
+        except Exception:
+            pass
 
     @staticmethod
     def get_config_path():
@@ -696,7 +720,6 @@ class ScreenshotExtractorApp:
         gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
         grad = np.sqrt(gx ** 2 + gy ** 2)
 
-        # 包含彩色/暗部/强纹理以及纯白页面或亮天空
         fg = (sat > 32) | (val < 150) | (grad > 26) | (val > 228)
         fg_u8 = fg.astype(np.uint8) * 255
 
