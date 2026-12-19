@@ -492,6 +492,11 @@ class ScreenshotExtractorApp:
     @classmethod
     def scan_vertical_photo_bounds(cls, img, x, y, w, h):
         H, W = img.shape[:2]
+        x = max(0, min(W - 1, int(x)))
+        y = max(0, min(H - 1, int(y)))
+        w = max(1, min(W - x, int(w)))
+        h = max(1, min(H - y, int(h)))
+
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
@@ -506,33 +511,41 @@ class ScreenshotExtractorApp:
         x2 = min(W, x + w - int(w * 0.10))
         if x2 <= x1:
             x1, x2 = max(0, x), min(W, x + w)
+        if x2 <= x1:
+            return x, y, w, h
 
         sat_roi = sat[:, x1:x2]
         val_roi = val[:, x1:x2]
         grad_roi = grad[:, x1:x2]
         gy_roi = gy[:, x1:x2]
 
-        white_mask = (val_roi >= 236) & (sat_roi < 25)
-        white_ratio = white_mask.mean(axis=1)
+        # 一维行特征，避免任何二维 argmax 越界
+        row_gy = gy_roi.mean(axis=1)
+        row_sat = sat_roi.mean(axis=1)
+        row_val = val_roi.mean(axis=1)
+        row_grad = grad_roi.mean(axis=1)
+        row_val_p80 = np.percentile(val_roi, 80, axis=1)
+        row_sat_p80 = np.percentile(sat_roi, 80, axis=1)
 
-        gray_mask = (sat_roi < 35) & (val_roi > 115) & (val_roi <= 228) & (grad_roi < 35)
-        gray_ratio = gray_mask.mean(axis=1)
+        white_mask = (val_roi >= 238) & (sat_roi < 25)
+        white_ratio = white_mask.mean(axis=1)
 
         cy1 = max(0, y + int(h * 0.20))
         cy2 = min(H, y + int(h * 0.80))
-        if cy2 > cy1:
-            center_white = float(np.mean(white_ratio[cy1:cy2]))
-        else:
-            center_white = 0.0
-        is_white_doc = center_white > 0.45
+        center_white = float(np.mean(white_ratio[cy1:cy2])) if cy2 > cy1 else 0.0
+        is_white_doc = center_white > 0.42
 
         if is_white_doc:
-            row_val65 = np.percentile(val_roi, 65, axis=1)
-            row_sat65 = np.percentile(sat_roi, 65, axis=1)
-            gray_uniform = (row_val65 >= 150) & (row_val65 <= 232) & (row_sat65 < 30)
-            is_bg_row = ((white_ratio < 0.38) & gray_uniform) | (gray_ratio > 0.70)
+            white_doc_row = (white_ratio > 0.38) & (row_val_p80 >= 236)
+            gray_like = (row_val_p80 >= 135) & (row_val_p80 <= 228) & (row_sat_p80 < 24)
+            is_bg_row = (~white_doc_row) & gray_like
         else:
-            is_bg_row = gray_ratio > 0.62
+            is_bg_row = (
+                (row_sat_p80 < 22) &
+                (row_val_p80 >= 135) &
+                (row_val_p80 <= 226) &
+                (row_grad < 30)
+            )
 
         def scan_down(start_idx, limit_idx, need=4):
             run = 0
@@ -568,22 +581,22 @@ class ScreenshotExtractorApp:
         new_bottom = y + h
 
         if b_up is not None:
-            cand = b_up + 1
+            cand = max(0, min(H - 1, b_up + 1))
             s1 = max(0, cand - 2)
             s2 = min(H, cand + 3)
             if s2 > s1:
-                peak = s1 + int(np.argmax(gy_roi[s1:s2]))
-                if gy_roi[peak] > 8 and abs(peak - cand) <= 2:
+                peak = s1 + int(np.argmax(row_gy[s1:s2]))
+                if row_gy[peak] > 6 and abs(peak - cand) <= 2:
                     cand = peak
             new_y = max(0, min(H - 1, cand))
 
         if b_down is not None:
-            cand = max(new_y + 10, b_down - 1)
+            cand = max(0, min(H, b_down - 1))
             s1 = max(0, cand - 2)
             s2 = min(H, cand + 3)
             if s2 > s1:
-                peak = s1 + int(np.argmax(gy_roi[s1:s2]))
-                if gy_roi[peak] > 8 and abs(peak - cand) <= 2:
+                peak = s1 + int(np.argmax(row_gy[s1:s2]))
+                if row_gy[peak] > 6 and abs(peak - cand) <= 2:
                     cand = peak
             new_bottom = max(0, min(H, cand))
 
@@ -595,6 +608,11 @@ class ScreenshotExtractorApp:
     @classmethod
     def scan_horizontal_photo_bounds(cls, img, x, y, w, h):
         H, W = img.shape[:2]
+        x = max(0, min(W - 1, int(x)))
+        y = max(0, min(H - 1, int(y)))
+        w = max(1, min(W - x, int(w)))
+        h = max(1, min(H - y, int(h)))
+
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
@@ -612,6 +630,8 @@ class ScreenshotExtractorApp:
         y2 = min(H, y + int(h * 0.92))
         if y2 <= y1:
             y1, y2 = max(0, y), min(H, y + h)
+        if y2 <= y1:
+            return x, y, w, h
 
         col_fg = fg[y1:y2, :].mean(axis=0)
         kernel = np.ones(5, dtype=np.float32) / 5.0
@@ -619,7 +639,7 @@ class ScreenshotExtractorApp:
         col_gx = gx[y1:y2, :].mean(axis=0)
 
         cx = int(x + w / 2)
-        cx = min(max(cx, 0), W - 1)
+        cx = max(0, min(W - 1, cx))
         threshold = 0.45
         min_low_run = 4
 
@@ -645,7 +665,7 @@ class ScreenshotExtractorApp:
         if not found_left:
             left = max(0, x)
 
-        right = x + w - 1
+        right = min(W - 1, x + w - 1)
         low_run = 0
         found_right = False
         for c in range(cx, W):
@@ -670,9 +690,10 @@ class ScreenshotExtractorApp:
         if right - left < W * 0.2:
             left, right = x, x + w - 1
 
-        new_x = int(left)
-        new_w = int(right - left + 1)
-        return new_x, y, new_w, h
+        left = max(0, min(W - 1, int(left)))
+        right = max(left, min(W - 1, int(right)))
+        new_w = max(1, right - left + 1)
+        return left, y, new_w, h
 
     @classmethod
     def extract_main_embedded(cls, img):
@@ -708,28 +729,28 @@ class ScreenshotExtractorApp:
         best_score = -1.0
 
         for cnt in contours:
-            x, y, w, h = cv2.boundingRect(cnt)
-            area = w * h
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            area = bw * bh
             area_ratio = area / float(total_area)
-            aspect = w / float(max(h, 1))
+            aspect = bw / float(max(bh, 1))
 
             if area_ratio < 0.08 or area_ratio > 0.92:
                 continue
-            if w < proc_w * 0.22 or h < proc_h * 0.12:
+            if bw < proc_w * 0.22 or bh < proc_h * 0.12:
                 continue
             if aspect < 0.40 or aspect > 4.5:
                 continue
 
-            cx = x + w / 2.0
-            cy = y + h / 2.0
+            cx = bx + bw / 2.0
+            cy = by + bh / 2.0
             norm_cx = cx / proc_w
             norm_cy = cy / proc_h
 
             if norm_cy < 0.12 or norm_cy > 0.90:
                 continue
 
-            roi_sat = sat[y:y + h, x:x + w]
-            roi_grad = grad[y:y + h, x:x + w]
+            roi_sat = sat[by:by + bh, bx:bx + bw]
+            roi_grad = grad[by:by + bh, bx:bx + bw]
             fill_ratio = cv2.contourArea(cnt) / float(max(area, 1))
 
             color_score = float(np.mean(roi_sat)) / 255.0
@@ -748,7 +769,7 @@ class ScreenshotExtractorApp:
 
             if score > best_score:
                 best_score = score
-                best = (x, y, w, h)
+                best = (bx, by, bw, bh)
 
         if best is None:
             x = int(W * 0.07)
@@ -756,14 +777,24 @@ class ScreenshotExtractorApp:
             w = int(W * 0.86)
             h = int(H * 0.70)
         else:
-            x, y, w, h = best
-            x = int(x / scale)
-            y = int(y / scale)
-            w = int(w / scale)
-            h = int(h / scale)
+            bx, by, bw, bh = best
+            x = int(round(bx / scale))
+            y = int(round(by / scale))
+            w = int(round(bw / scale))
+            h = int(round(bh / scale))
+
+        x = max(0, min(W - 1, x))
+        y = max(0, min(H - 1, y))
+        w = max(1, min(W - x, w))
+        h = max(1, min(H - y, h))
 
         x, y, w, h = cls.scan_vertical_photo_bounds(img, x, y, w, h)
         x, y, w, h = cls.scan_horizontal_photo_bounds(img, x, y, w, h)
+
+        x = max(0, min(W - 1, x))
+        y = max(0, min(H - 1, y))
+        w = max(1, min(W - x, w))
+        h = max(1, min(H - y, h))
         return x, y, w, h
 
     @staticmethod
