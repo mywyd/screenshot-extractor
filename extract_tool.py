@@ -489,59 +489,6 @@ class ScreenshotExtractorApp:
         data = np.fromfile(path, dtype=np.uint8)
         return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
-    @staticmethod
-    def refine_box(img, x, y, w, h):
-        H, W = img.shape[:2]
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
-
-        gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
-        gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
-
-        margin_x = max(25, int(W * 0.07))
-        margin_y = max(10, int(H * 0.03))
-
-        lx1 = max(0, x - margin_x)
-        lx2 = min(W - 1, x + margin_x)
-        rx1 = max(0, x + w - margin_x)
-        rx2 = min(W - 1, x + w + margin_x)
-
-        y1 = max(0, y)
-        y2 = min(H, y + h)
-
-        if lx2 > lx1 and y2 > y1:
-            col_prof = gx[y1:y2, lx1:lx2].mean(axis=0)
-            x = lx1 + int(np.argmax(col_prof))
-        if rx2 > rx1 and y2 > y1:
-            col_prof = gx[y1:y2, rx1:rx2].mean(axis=0)
-            new_x2 = rx1 + int(np.argmax(col_prof))
-            if new_x2 > x + 20:
-                w = new_x2 - x
-
-        x1 = max(0, x)
-        x2 = min(W, x + w)
-
-        ty1 = max(0, y - margin_y)
-        ty2 = min(H - 1, y + margin_y)
-        by1 = max(0, y + h - margin_y)
-        by2 = min(H - 1, y + h + margin_y)
-
-        if ty2 > ty1 and x2 > x1:
-            row_prof = gy[ty1:ty2, x1:x2].mean(axis=1)
-            y = ty1 + int(np.argmax(row_prof))
-        if by2 > by1 and x2 > x1:
-            row_prof = gy[by1:by2, x1:x2].mean(axis=1)
-            new_y2 = by1 + int(np.argmax(row_prof))
-            if new_y2 > y + 20:
-                h = new_y2 - y
-
-        inset = 2
-        x = min(max(0, x + inset), W - 2)
-        y = min(max(0, y + inset), H - 2)
-        w = max(10, min(w - 2 * inset, W - x))
-        h = max(10, min(h - 2 * inset, H - y))
-
-        return x, y, w, h
-
     @classmethod
     def scan_vertical_photo_bounds(cls, img, x, y, w, h):
         H, W = img.shape[:2]
@@ -555,8 +502,8 @@ class ScreenshotExtractorApp:
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
-        x1 = max(0, x + int(w * 0.08))
-        x2 = min(W, x + w - int(w * 0.08))
+        x1 = max(0, x + int(w * 0.10))
+        x2 = min(W, x + w - int(w * 0.10))
         if x2 <= x1:
             x1, x2 = max(0, x), min(W, x + w)
 
@@ -565,60 +512,85 @@ class ScreenshotExtractorApp:
         grad_roi = grad[:, x1:x2]
         gy_roi = gy[:, x1:x2]
 
-        is_gray = (sat_roi < 35) & (val_roi > 115) & (val_roi <= 228) & (grad_roi < 30)
-        bg_ratio = is_gray.mean(axis=1)
-        is_bg_row = bg_ratio > 0.72
-        row_gy = gy_roi.mean(axis=1)
+        white_mask = (val_roi >= 236) & (sat_roi < 25)
+        white_ratio = white_mask.mean(axis=1)
 
-        def find_bg_boundary(start_idx, step, limit_idx, need=4):
+        gray_mask = (sat_roi < 35) & (val_roi > 115) & (val_roi <= 228) & (grad_roi < 35)
+        gray_ratio = gray_mask.mean(axis=1)
+
+        cy1 = max(0, y + int(h * 0.20))
+        cy2 = min(H, y + int(h * 0.80))
+        if cy2 > cy1:
+            center_white = float(np.mean(white_ratio[cy1:cy2]))
+        else:
+            center_white = 0.0
+        is_white_doc = center_white > 0.45
+
+        if is_white_doc:
+            row_val65 = np.percentile(val_roi, 65, axis=1)
+            row_sat65 = np.percentile(sat_roi, 65, axis=1)
+            gray_uniform = (row_val65 >= 150) & (row_val65 <= 232) & (row_sat65 < 30)
+            is_bg_row = ((white_ratio < 0.38) & gray_uniform) | (gray_ratio > 0.70)
+        else:
+            is_bg_row = gray_ratio > 0.62
+
+        def scan_down(start_idx, limit_idx, need=4):
             run = 0
-            idx = start_idx
-            while idx != limit_idx:
+            for idx in range(start_idx, limit_idx + 1):
                 if is_bg_row[idx]:
                     run += 1
                     if run >= need:
-                        return idx - (run - 1) * step
+                        return idx - (run - 1)
                 else:
                     run = 0
-                idx += step
             return None
+
+        def scan_up(start_idx, limit_idx, need=4):
+            run = 0
+            for idx in range(start_idx, limit_idx - 1, -1):
+                if is_bg_row[idx]:
+                    run += 1
+                    if run >= need:
+                        return idx + (run - 1)
+                else:
+                    run = 0
+            return None
+
+        start_down = min(H - 1, y + int(h * 0.55))
+        limit_down = min(H - 1, y + h + int(H * 0.35))
+        b_down = scan_down(start_down, limit_down, need=4)
+
+        start_up = max(0, y + int(h * 0.45))
+        limit_up = max(0, y - int(H * 0.35))
+        b_up = scan_up(start_up, limit_up, need=4)
 
         new_y = y
         new_bottom = y + h
 
-        top_limit = max(0, y - int(H * 0.35))
-        b_up = find_bg_boundary(y, -1, top_limit, need=4)
         if b_up is not None:
-            s1 = max(0, b_up - 4)
-            s2 = min(H, b_up + 5)
+            cand = b_up + 1
+            s1 = max(0, cand - 2)
+            s2 = min(H, cand + 3)
             if s2 > s1:
-                peak = s1 + int(np.argmax(row_gy[s1:s2]))
-                if row_gy[peak] > 8:
-                    new_y = min(H - 1, peak + 1)
-                else:
-                    new_y = min(H - 1, b_up + 1)
-            else:
-                new_y = min(H - 1, b_up + 1)
+                peak = s1 + int(np.argmax(gy_roi[s1:s2]))
+                if gy_roi[peak] > 8 and abs(peak - cand) <= 2:
+                    cand = peak
+            new_y = max(0, min(H - 1, cand))
 
-        bottom_start = y + h - 1
-        bottom_limit = min(H - 1, y + h + int(H * 0.25))
-        b_down = find_bg_boundary(bottom_start, 1, bottom_limit, need=4)
         if b_down is not None:
-            s1 = max(0, b_down - 4)
-            s2 = min(H, b_down + 5)
+            cand = max(new_y + 10, b_down - 1)
+            s1 = max(0, cand - 2)
+            s2 = min(H, cand + 3)
             if s2 > s1:
-                peak = s1 + int(np.argmax(row_gy[s1:s2]))
-                if row_gy[peak] > 8:
-                    new_bottom = max(0, peak)
-                else:
-                    new_bottom = max(0, b_down)
-            else:
-                new_bottom = max(0, b_down)
+                peak = s1 + int(np.argmax(gy_roi[s1:s2]))
+                if gy_roi[peak] > 8 and abs(peak - cand) <= 2:
+                    cand = peak
+            new_bottom = max(0, min(H, cand))
 
-        if new_bottom - new_y < H * 0.2:
+        if new_bottom - new_y < H * 0.15:
             return x, y, w, h
 
-        return x, new_y, w, new_bottom - new_y
+        return x, int(new_y), w, int(new_bottom - new_y)
 
     @classmethod
     def scan_horizontal_photo_bounds(cls, img, x, y, w, h):
@@ -790,7 +762,6 @@ class ScreenshotExtractorApp:
             w = int(w / scale)
             h = int(h / scale)
 
-        x, y, w, h = cls.refine_box(img, x, y, w, h)
         x, y, w, h = cls.scan_vertical_photo_bounds(img, x, y, w, h)
         x, y, w, h = cls.scan_horizontal_photo_bounds(img, x, y, w, h)
         return x, y, w, h
