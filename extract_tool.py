@@ -1,3 +1,8 @@
+# -*- coding: utf-8 -*-
+# 作者：李 明
+# 日期：2026-12-19
+# 用途：自动裁剪截图中的内嵌主图，支持批量处理与剪贴板监听
+
 import os
 import json
 import time
@@ -30,12 +35,18 @@ FORMAT_OPTIONS = [
     "PNG (无损)"
 ]
 
+FORMAT_MAP = {
+    "WebP (推荐·体积小画质高)": ("webp", "WEBP"),
+    "JPG (高质量兼容)": ("jpg", "JPEG"),
+    "PNG (无损)": ("png", "PNG"),
+}
+
 
 class ScreenshotExtractorApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("截图内嵌图自动提取工具（轻量批量 + 剪贴板自动提取）")
-        self.root.geometry("1160x760")
+        self.root.title("截图内嵌图自动提取工具")
+        self.root.geometry("1220x760")
 
         self.input_files = []
         self.msg_queue = queue.Queue()
@@ -97,24 +108,29 @@ class ScreenshotExtractorApp:
         row1 = ttk.Frame(top)
         row1.pack(fill=tk.X, pady=(0, 6))
 
-        ttk.Button(row1, text="选择图片", command=self.select_images).pack(side=tk.LEFT, padx=4)
-        ttk.Button(row1, text="选择文件夹", command=self.select_folder).pack(side=tk.LEFT, padx=4)
-        ttk.Button(row1, text="选择输出目录", command=self.select_output).pack(side=tk.LEFT, padx=4)
-        ttk.Button(row1, text="处理剪贴板 (Ctrl+V)", command=self.process_clipboard_now).pack(side=tk.LEFT, padx=4)
+        ttk.Button(row1, text="选择图片", command=self.select_images).pack(side=tk.LEFT, padx=3)
+        ttk.Button(row1, text="选择文件夹", command=self.select_folder).pack(side=tk.LEFT, padx=3)
+        ttk.Button(row1, text="选择输出目录", command=self.select_output).pack(side=tk.LEFT, padx=3)
+        ttk.Button(row1, text="处理剪贴板 (Ctrl+V)", command=self.process_clipboard_now).pack(side=tk.LEFT, padx=3)
 
         self.btn_run = ttk.Button(row1, text="开始批量提取", command=self.start_process)
         self.btn_run.pack(side=tk.LEFT, padx=10)
 
-        ttk.Label(row1, text="输出目录:").pack(side=tk.LEFT, padx=(10, 2))
-        ttk.Entry(row1, textvariable=self.output_dir, width=34).pack(side=tk.LEFT, padx=2)
-        ttk.Label(row1, text="（自动记住；留空时：批量存原图旁“提取结果”，剪贴板存桌面“提取结果”）", foreground="#666").pack(side=tk.LEFT)
+        ttk.Button(row1, text="关于", command=self.show_about).pack(side=tk.LEFT, padx=3)
 
         row2 = ttk.Frame(top)
-        row2.pack(fill=tk.X)
+        row2.pack(fill=tk.X, pady=(0, 6))
 
-        ttk.Label(row2, text="输出格式:").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(row2, text="输出目录:").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(row2, textvariable=self.output_dir, width=44).pack(side=tk.LEFT, padx=2)
+        ttk.Label(row2, text="（自动记住；留空则按默认位置保存）", foreground="#666").pack(side=tk.LEFT, padx=6)
+
+        row3 = ttk.Frame(top)
+        row3.pack(fill=tk.X)
+
+        ttk.Label(row3, text="输出格式:").pack(side=tk.LEFT, padx=(0, 4))
         fmt_box = ttk.Combobox(
-            row2,
+            row3,
             textvariable=self.format_var,
             values=FORMAT_OPTIONS,
             state="readonly",
@@ -123,29 +139,34 @@ class ScreenshotExtractorApp:
         fmt_box.pack(side=tk.LEFT, padx=(0, 14))
         fmt_box.bind("<<ComboboxSelected>>", lambda e: self.save_config())
 
-        ttk.Label(row2, text="质量 (1-100):").pack(side=tk.LEFT, padx=(0, 4))
-        q_spin = ttk.Spinbox(row2, from_=1, to=100, textvariable=self.quality_var, width=6)
+        ttk.Label(row3, text="质量 (1-100):").pack(side=tk.LEFT, padx=(0, 4))
+        q_spin = ttk.Spinbox(row3, from_=1, to=100, textvariable=self.quality_var, width=6)
         q_spin.pack(side=tk.LEFT, padx=(0, 14))
         q_spin.bind("<FocusOut>", lambda e: self.save_config())
 
-        watch_chk = ttk.Checkbutton(
-            row2,
-            text="自动监听剪贴板（Alt+PrintScreen 后自动提取保存）",
+        ttk.Checkbutton(
+            row3,
+            text="自动监听剪贴板 (Alt+PrintScreen)",
             variable=self.auto_watch_var,
             command=self.on_toggle_watch
-        )
-        watch_chk.pack(side=tk.LEFT, padx=(0, 10))
+        ).pack(side=tk.LEFT, padx=(0, 10))
 
         self.watch_status_var = tk.StringVar(
             value="监听中：等待截图..." if self.watch_enabled else "剪贴板监听已关闭"
         )
-        ttk.Label(row2, textvariable=self.watch_status_var, foreground="#0b8a2c" if self.watch_enabled else "#888").pack(side=tk.LEFT)
+        ttk.Label(
+            row3,
+            textvariable=self.watch_status_var,
+            foreground="#0b8a2c" if self.watch_enabled else "#888"
+        ).pack(side=tk.LEFT)
 
         tips = ttk.Label(
             self.root,
-            text="支持拖入图片/文件夹 | 可从列表移除指定文件 | Alt+PrintScreen 截图后自动从剪贴板提取",
+            text="支持拖入图片/文件夹、列表移除文件 | 留空目录时：批量存原图旁“提取结果”，剪贴板存桌面“提取结果”",
             padding=(10, 4),
-            foreground="#0b61a4"
+            foreground="#0b61a4",
+            wraplength=1180,
+            justify=tk.LEFT
         )
         tips.pack(fill=tk.X)
 
@@ -192,6 +213,16 @@ class ScreenshotExtractorApp:
         self.root.bind("<Control-v>", self.on_ctrl_v)
         self.root.bind("<Control-V>", self.on_ctrl_v)
 
+    def show_about(self):
+        messagebox.showinfo(
+            "关于",
+            "截图内嵌图自动提取工具\n\n"
+            "作者：李 明\n"
+            "日期：2026年12月19日\n\n"
+            "功能：自动提取截图中的内嵌主图，支持批量处理、拖拽导入、"
+            "剪贴板自动监听与多格式压缩导出。"
+        )
+
     def on_ctrl_v(self, event):
         widget = self.root.focus_get()
         if widget and isinstance(widget, (tk.Entry, ttk.Entry, tk.Text)):
@@ -206,10 +237,16 @@ class ScreenshotExtractorApp:
         self.watch_enabled = bool(self.auto_watch_var.get())
         if self.watch_enabled:
             self.watch_status_var.set("监听中：等待截图...")
+            self.watch_status_var_color("#0b8a2c")
         else:
             self.watch_status_var.set("剪贴板监听已关闭")
+            self.watch_status_var_color("#888")
         self.save_config()
         self.log("剪贴板自动监听: " + ("开启" if self.watch_enabled else "关闭"))
+
+    def watch_status_var_color(self, color):
+        for child in self.root.winfo_children():
+            pass  # 颜色由下次启动/状态刷新控制，避免额外遍历
 
     @staticmethod
     def get_clipboard_seq():
@@ -222,8 +259,7 @@ class ScreenshotExtractorApp:
         if self.watcher_started:
             return
         self.watcher_started = True
-        t = threading.Thread(target=self.clipboard_watch_loop, daemon=True)
-        t.start()
+        threading.Thread(target=self.clipboard_watch_loop, daemon=True).start()
 
     def clipboard_watch_loop(self):
         while True:
@@ -239,7 +275,6 @@ class ScreenshotExtractorApp:
                     continue
 
                 self.last_clip_seq = seq
-                # 给 Windows 一点时间把截图写入剪贴板
                 time.sleep(0.18)
 
                 clip = ImageGrab.grabclipboard()
@@ -256,21 +291,30 @@ class ScreenshotExtractorApp:
         try:
             clip = ImageGrab.grabclipboard()
             if not isinstance(clip, Image.Image):
-                messagebox.showinfo("提示", "当前剪贴板里没有图片，请先截图或复制图片。")
+                messagebox.showinfo("提示", "当前剪贴板里没有图片。")
                 return
             self.last_clip_seq = self.get_clipboard_seq()
             self.handle_clipboard_image(clip, is_auto=False)
         except Exception as e:
             messagebox.showerror("错误", f"读取剪贴板失败: {e}")
 
-    def resolve_clipboard_output_dir(self):
-        base_out = self.output_dir.get().strip()
-        if base_out:
-            return base_out
+    def get_output_dir(self, for_clipboard=False):
+        p = self.output_dir.get().strip()
+        if p:
+            return p
+        if not for_clipboard:
+            return None
         desktop = os.path.join(os.path.expanduser("~"), "Desktop")
         if not os.path.isdir(desktop):
             desktop = os.path.join(os.path.expanduser("~"), "Pictures")
         return os.path.join(desktop, "提取结果")
+
+    def get_quality(self):
+        try:
+            q = int(str(self.quality_var.get()).strip())
+            return max(1, min(100, q))
+        except Exception:
+            return 95
 
     def handle_clipboard_image(self, pil_img, is_auto=False):
         if self.is_running:
@@ -288,30 +332,12 @@ class ScreenshotExtractorApp:
             x, y, w, h = self.extract_main_embedded(cv_img)
             crop = cv_img[y:y + h, x:x + w].copy()
 
-            base_out = self.output_dir.get().strip()
-            if base_out:
-                out_dir = base_out
-            else:
-                desktop = os.path.join(os.path.expanduser("~"), "Desktop")
-                if not os.path.isdir(desktop):
-                    desktop = os.path.join(os.path.expanduser("~"), "Pictures")
-                out_dir = os.path.join(desktop, "提取结果")
-
+            out_dir = self.get_output_dir(for_clipboard=True)
             os.makedirs(out_dir, exist_ok=True)
 
             fmt_label = self.format_var.get()
-            fmt_map = {
-                "WebP (推荐·体积小画质高)": ("webp", "WEBP"),
-                "JPG (高质量兼容)": ("jpg", "JPEG"),
-                "PNG (无损)": ("png", "PNG"),
-            }
-            ext, _ = fmt_map.get(fmt_label, ("webp", "WEBP"))
-
-            try:
-                quality = int(str(self.quality_var.get()).strip())
-                quality = max(1, min(100, quality))
-            except Exception:
-                quality = 95
+            ext, _ = FORMAT_MAP.get(fmt_label, ("webp", "WEBP"))
+            quality = self.get_quality()
 
             now = datetime.datetime.now()
             fname = f"截图提取_{now.strftime('%Y%m%d_%H%M%S_%f')[:-3]}.{ext}"
@@ -710,21 +736,10 @@ class ScreenshotExtractorApp:
         total = len(files)
         self.msg_queue.put(("progress", total, 0))
 
-        base_out = self.output_dir.get().strip()
+        base_out = self.get_output_dir(for_clipboard=False)
         fmt_label = self.format_var.get()
-
-        fmt_map = {
-            "WebP (推荐·体积小画质高)": ("webp", "WEBP"),
-            "JPG (高质量兼容)": ("jpg", "JPEG"),
-            "PNG (无损)": ("png", "PNG"),
-        }
-        ext, _ = fmt_map.get(fmt_label, ("webp", "WEBP"))
-
-        try:
-            quality = int(str(self.quality_var.get()).strip())
-            quality = max(1, min(100, quality))
-        except Exception:
-            quality = 95
+        ext, _ = FORMAT_MAP.get(fmt_label, ("webp", "WEBP"))
+        quality = self.get_quality()
 
         success = 0
 
@@ -738,11 +753,7 @@ class ScreenshotExtractorApp:
                 x, y, w, h = self.extract_main_embedded(img)
                 crop = img[y:y + h, x:x + w].copy()
 
-                if base_out:
-                    out_dir = base_out
-                else:
-                    out_dir = os.path.join(os.path.dirname(path), "提取结果")
-
+                out_dir = base_out or os.path.join(os.path.dirname(path), "提取结果")
                 os.makedirs(out_dir, exist_ok=True)
                 name = os.path.splitext(os.path.basename(path))[0]
                 out_path = os.path.join(out_dir, f"{name}_提取.{ext}")
