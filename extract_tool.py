@@ -668,28 +668,31 @@ class ScreenshotExtractorApp:
             val_roi = val[:, inner_x1:inner_x2]
             sat_roi = sat[:, inner_x1:inner_x2]
             grad_roi = grad[:, inner_x1:inner_x2]
-
             row_slice = small[:, inner_x1:inner_x2, :]
             row_med = np.median(row_slice, axis=1).astype(np.float32)
 
-            dist_mask = np.abs(row_med - mask_bgr[None, :]).sum(axis=1)
+            # 每通道平均差，避免三通道求和导致轻微灰阶变化被误判
+            dist_per_ch = np.abs(row_med - mask_bgr[None, :]).mean(axis=1)
             blue_shift = (row_med[:, 0] - row_med[:, 2]) - mask_blue_shift
 
-            row_white_ratio = ((val_roi >= 238) & (sat_roi < 25)).mean(axis=1)
-            row_very_dark_ratio = (val_roi < 100).mean(axis=1)
-            row_color_ratio = (sat_roi > 35).mean(axis=1)
+            row_white_ratio = ((val_roi >= 242) & (sat_roi < 25)).mean(axis=1)
+            row_dark_ratio = (val_roi < 115).mean(axis=1)
+            row_color_ratio = (sat_roi > 45).mean(axis=1)
+            row_blue_ratio = ((row_slice[:, :, 0] - row_slice[:, :, 2]) > 8).mean(axis=1)
+            row_strong_grad = (grad_roi > 35).mean(axis=1)
             row_grad = grad_roi.mean(axis=1)
 
+            # 照片内容：强暗部、强彩色、真亮云、蓝天、强纹理、明显偏离遮罩
             photo_content = (
-                (dist_mask > 16.0) |
-                (np.abs(blue_shift) > 4.5) |
-                (row_color_ratio > 0.06) |
-                (row_very_dark_ratio > 0.04) |
-                (row_white_ratio > 0.28) |
-                (row_grad > 24.0)
+                (row_dark_ratio > 0.03) |
+                (row_color_ratio > 0.04) |
+                (row_white_ratio > 0.45) |
+                (row_blue_ratio > 0.30) |
+                (row_strong_grad > 0.06) |
+                (dist_per_ch > 22.0) |
+                (np.abs(blue_shift) > 6.5)
             )
-            close_to_mask = (dist_mask < 15.0) & (np.abs(blue_shift) < 4.5)
-            is_bg_row = (~photo_content) & (close_to_mask | (row_grad < 16.0))
+            is_bg_row = (~photo_content) & ((dist_per_ch < 18.0) | (row_grad < 12.0))
 
             cym = proc_h // 2
             need = 4
