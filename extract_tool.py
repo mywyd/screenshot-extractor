@@ -490,312 +490,229 @@ class ScreenshotExtractorApp:
         return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
     @classmethod
-    def scan_vertical_photo_bounds(cls, img, x, y, w, h):
-        H, W = img.shape[:2]
-        x = max(0, min(W - 1, int(x)))
-        y = max(0, min(H - 1, int(y)))
-        w = max(1, min(W - x, int(w)))
-        h = max(1, min(H - y, int(h)))
-
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
-
-        gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
-        gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
-        grad = np.sqrt(gx * gx + gy * gy)
-
-        sat = hsv[:, :, 1].astype(np.float32)
-        val = hsv[:, :, 2].astype(np.float32)
-
-        x1 = max(0, x + int(w * 0.10))
-        x2 = min(W, x + w - int(w * 0.10))
-        if x2 <= x1:
-            x1, x2 = max(0, x), min(W, x + w)
-        if x2 <= x1:
-            return x, y, w, h
-
-        sat_roi = sat[:, x1:x2]
-        val_roi = val[:, x1:x2]
-        grad_roi = grad[:, x1:x2]
-        gy_roi = gy[:, x1:x2]
-
-        # 一维行特征，避免任何二维 argmax 越界
-        row_gy = gy_roi.mean(axis=1)
-        row_sat = sat_roi.mean(axis=1)
-        row_val = val_roi.mean(axis=1)
-        row_grad = grad_roi.mean(axis=1)
-        row_val_p80 = np.percentile(val_roi, 80, axis=1)
-        row_sat_p80 = np.percentile(sat_roi, 80, axis=1)
-
-        white_mask = (val_roi >= 238) & (sat_roi < 25)
-        white_ratio = white_mask.mean(axis=1)
-
-        cy1 = max(0, y + int(h * 0.20))
-        cy2 = min(H, y + int(h * 0.80))
-        center_white = float(np.mean(white_ratio[cy1:cy2])) if cy2 > cy1 else 0.0
-        is_white_doc = center_white > 0.42
-
-        if is_white_doc:
-            white_doc_row = (white_ratio > 0.38) & (row_val_p80 >= 236)
-            gray_like = (row_val_p80 >= 135) & (row_val_p80 <= 228) & (row_sat_p80 < 24)
-            is_bg_row = (~white_doc_row) & gray_like
-        else:
-            is_bg_row = (
-                (row_sat_p80 < 22) &
-                (row_val_p80 >= 135) &
-                (row_val_p80 <= 226) &
-                (row_grad < 30)
-            )
-
-        def scan_down(start_idx, limit_idx, need=4):
-            run = 0
-            for idx in range(start_idx, limit_idx + 1):
-                if is_bg_row[idx]:
-                    run += 1
-                    if run >= need:
-                        return idx - (run - 1)
-                else:
-                    run = 0
-            return None
-
-        def scan_up(start_idx, limit_idx, need=4):
-            run = 0
-            for idx in range(start_idx, limit_idx - 1, -1):
-                if is_bg_row[idx]:
-                    run += 1
-                    if run >= need:
-                        return idx + (run - 1)
-                else:
-                    run = 0
-            return None
-
-        start_down = min(H - 1, y + int(h * 0.55))
-        limit_down = min(H - 1, y + h + int(H * 0.35))
-        b_down = scan_down(start_down, limit_down, need=4)
-
-        start_up = max(0, y + int(h * 0.45))
-        limit_up = max(0, y - int(H * 0.35))
-        b_up = scan_up(start_up, limit_up, need=4)
-
-        new_y = y
-        new_bottom = y + h
-
-        if b_up is not None:
-            cand = max(0, min(H - 1, b_up + 1))
-            s1 = max(0, cand - 2)
-            s2 = min(H, cand + 3)
-            if s2 > s1:
-                peak = s1 + int(np.argmax(row_gy[s1:s2]))
-                if row_gy[peak] > 6 and abs(peak - cand) <= 2:
-                    cand = peak
-            new_y = max(0, min(H - 1, cand))
-
-        if b_down is not None:
-            cand = max(0, min(H, b_down - 1))
-            s1 = max(0, cand - 2)
-            s2 = min(H, cand + 3)
-            if s2 > s1:
-                peak = s1 + int(np.argmax(row_gy[s1:s2]))
-                if row_gy[peak] > 6 and abs(peak - cand) <= 2:
-                    cand = peak
-            new_bottom = max(0, min(H, cand))
-
-        if new_bottom - new_y < H * 0.15:
-            return x, y, w, h
-
-        return x, int(new_y), w, int(new_bottom - new_y)
-
-    @classmethod
-    def scan_horizontal_photo_bounds(cls, img, x, y, w, h):
-        H, W = img.shape[:2]
-        x = max(0, min(W - 1, int(x)))
-        y = max(0, min(H - 1, int(y)))
-        w = max(1, min(W - x, int(w)))
-        h = max(1, min(H - y, int(h)))
-
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
-
-        gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
-        gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
-        grad = np.sqrt(gx * gx + gy * gy)
-
-        sat = hsv[:, :, 1].astype(np.float32)
-        val = hsv[:, :, 2].astype(np.float32)
-
-        gray_bg = (sat < 35) & (val > 115) & (val <= 228) & (grad < 28)
-        fg = (~gray_bg).astype(np.float32)
-
-        y1 = max(0, y + int(h * 0.08))
-        y2 = min(H, y + int(h * 0.92))
-        if y2 <= y1:
-            y1, y2 = max(0, y), min(H, y + h)
-        if y2 <= y1:
-            return x, y, w, h
-
-        col_fg = fg[y1:y2, :].mean(axis=0)
-        kernel = np.ones(5, dtype=np.float32) / 5.0
-        col_smooth = np.convolve(col_fg, kernel, mode="same")
-        col_gx = gx[y1:y2, :].mean(axis=0)
-
-        cx = int(x + w / 2)
-        cx = max(0, min(W - 1, cx))
-        threshold = 0.45
-        min_low_run = 4
-
-        left = x
-        low_run = 0
-        found_left = False
-        for c in range(cx, -1, -1):
-            if col_smooth[c] < threshold:
-                low_run += 1
-                if low_run >= min_low_run:
-                    boundary_c = c + min_low_run
-                    s1 = max(0, boundary_c - 6)
-                    s2 = min(W, boundary_c + 8)
-                    if s2 > s1:
-                        peak = s1 + int(np.argmax(col_gx[s1:s2]))
-                        left = min(W - 1, peak + 3)
-                    else:
-                        left = boundary_c
-                    found_left = True
-                    break
-            else:
-                low_run = 0
-        if not found_left:
-            left = max(0, x)
-
-        right = min(W - 1, x + w - 1)
-        low_run = 0
-        found_right = False
-        for c in range(cx, W):
-            if col_smooth[c] < threshold:
-                low_run += 1
-                if low_run >= min_low_run:
-                    boundary_c = c - min_low_run
-                    s1 = max(0, boundary_c - 8)
-                    s2 = min(W, boundary_c + 6)
-                    if s2 > s1:
-                        peak = s1 + int(np.argmax(col_gx[s1:s2]))
-                        right = max(0, peak - 3)
-                    else:
-                        right = boundary_c
-                    found_right = True
-                    break
-            else:
-                low_run = 0
-        if not found_right:
-            right = min(W - 1, x + w - 1)
-
-        if right - left < W * 0.2:
-            left, right = x, x + w - 1
-
-        left = max(0, min(W - 1, int(left)))
-        right = max(left, min(W - 1, int(right)))
-        new_w = max(1, right - left + 1)
-        return left, y, new_w, h
-
-    @classmethod
     def extract_main_embedded(cls, img):
         H, W = img.shape[:2]
+        if H < 20 or W < 20:
+            return 0, 0, W, H
 
         proc_w = 640
         scale = proc_w / float(W)
-        proc_h = max(1, int(H * scale))
+        proc_h = max(1, int(round(H * scale)))
         small = cv2.resize(img, (proc_w, proc_h), interpolation=cv2.INTER_AREA)
 
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        b_ch, g_ch, r_ch = cv2.split(small.astype(np.float32))
+
+        gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+        gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+        grad = np.sqrt(gx * gx + gy * gy)
 
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
-        gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
-        gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
-        grad = np.sqrt(gx ** 2 + gy ** 2)
 
-        fg = (sat > 32) | (val < 150) | (grad > 26) | (val > 228)
-        fg_u8 = fg.astype(np.uint8) * 255
-
-        k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
-        fg_clean = cv2.morphologyEx(fg_u8, cv2.MORPH_OPEN, k_open)
-
-        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (31, 31))
-        closed = cv2.morphologyEx(fg_clean, cv2.MORPH_CLOSE, k_close, iterations=2)
-
-        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        total_area = proc_w * proc_h
-        best = None
-        best_score = -1.0
-
-        for cnt in contours:
-            bx, by, bw, bh = cv2.boundingRect(cnt)
-            area = bw * bh
-            area_ratio = area / float(total_area)
-            aspect = bw / float(max(bh, 1))
-
-            if area_ratio < 0.08 or area_ratio > 0.92:
-                continue
-            if bw < proc_w * 0.22 or bh < proc_h * 0.12:
-                continue
-            if aspect < 0.40 or aspect > 4.5:
-                continue
-
-            cx = bx + bw / 2.0
-            cy = by + bh / 2.0
-            norm_cx = cx / proc_w
-            norm_cy = cy / proc_h
-
-            if norm_cy < 0.12 or norm_cy > 0.90:
-                continue
-
-            roi_sat = sat[by:by + bh, bx:bx + bw]
-            roi_grad = grad[by:by + bh, bx:bx + bw]
-            fill_ratio = cv2.contourArea(cnt) / float(max(area, 1))
-
-            color_score = float(np.mean(roi_sat)) / 255.0
-            texture_score = float(np.mean(roi_grad)) / 80.0
-            center_score = 1.0 - min(1.0, ((norm_cx - 0.5) ** 2 + (norm_cy - 0.5) ** 2) ** 0.5 * 2.2)
-            size_score = min(area_ratio / 0.55, 1.0)
-            rect_score = min(fill_ratio, 1.0)
-
-            score = (
-                0.28 * color_score +
-                0.24 * min(texture_score, 1.2) +
-                0.16 * center_score +
-                0.22 * size_score +
-                0.10 * rect_score
-            )
-
-            if score > best_score:
-                best_score = score
-                best = (bx, by, bw, bh)
-
-        if best is None:
-            x = int(W * 0.07)
-            y = int(H * 0.15)
-            w = int(W * 0.86)
-            h = int(H * 0.70)
+        # 1. 从左右外侧条带采样 UI 灰色遮罩颜色
+        lx1 = max(0, int(proc_w * 0.015))
+        lx2 = max(lx1 + 1, int(proc_w * 0.045))
+        rx1 = min(proc_w - 1, int(proc_w * 0.955))
+        rx2 = min(proc_w, int(proc_w * 0.985))
+        edge_strips = []
+        if lx2 > lx1:
+            edge_strips.append(small[:, lx1:lx2, :].reshape(-1, 3))
+        if rx2 > rx1:
+            edge_strips.append(small[:, rx1:rx2, :].reshape(-1, 3))
+        if edge_strips:
+            edge_pixels = np.concatenate(edge_strips, axis=0)
+            mask_bgr = np.median(edge_pixels, axis=0).astype(np.float32)
         else:
-            bx, by, bw, bh = best
-            x = int(round(bx / scale))
-            y = int(round(by / scale))
-            w = int(round(bw / scale))
-            h = int(round(bh / scale))
+            mask_bgr = np.array([200.0, 200.0, 200.0], dtype=np.float32)
+        mask_blue_shift = float(mask_bgr[0] - mask_bgr[2])
 
-        x = max(0, min(W - 1, x))
-        y = max(0, min(H - 1, y))
-        w = max(1, min(W - x, w))
-        h = max(1, min(H - y, h))
+        # 2. 用中间高度带的竖直边缘找左右边界
+        y_band1 = int(proc_h * 0.18)
+        y_band2 = int(proc_h * 0.82)
+        if y_band2 <= y_band1:
+            y_band1, y_band2 = int(proc_h * 0.10), int(proc_h * 0.90)
 
-        x, y, w, h = cls.scan_vertical_photo_bounds(img, x, y, w, h)
-        x, y, w, h = cls.scan_horizontal_photo_bounds(img, x, y, w, h)
+        col_gx = gx[y_band1:y_band2, :].mean(axis=0)
+        k_col = np.ones(5, dtype=np.float32) / 5.0
+        col_gx_s = np.convolve(col_gx, k_col, mode="same")
 
-        x = max(0, min(W - 1, x))
-        y = max(0, min(H - 1, y))
-        w = max(1, min(W - x, w))
-        h = max(1, min(H - y, h))
-        return x, y, w, h
+        left_min = max(2, int(proc_w * 0.015))
+        left_max = max(left_min + 1, int(proc_w * 0.22))
+        right_min = min(proc_w - 3, int(proc_w * 0.78))
+        right_max = min(proc_w - 2, int(proc_w * 0.985))
+
+        if left_max > left_min:
+            x_left_p = left_min + int(np.argmax(col_gx_s[left_min:left_max]))
+        else:
+            x_left_p = int(proc_w * 0.06)
+
+        if right_max > right_min:
+            x_right_p = right_min + int(np.argmax(col_gx_s[right_min:right_max]))
+        else:
+            x_right_p = int(proc_w * 0.94)
+
+        if x_right_p - x_left_p < proc_w * 0.35:
+            x_left_p = int(proc_w * 0.06)
+            x_right_p = int(proc_w * 0.94)
+
+        inner_x1 = max(0, x_left_p + 3)
+        inner_x2 = min(proc_w, x_right_p - 3)
+        if inner_x2 <= inner_x1:
+            inner_x1, inner_x2 = x_left_p, x_right_p
+
+        # 3. 在内部宽度上分析每一行
+        val_roi = val[:, inner_x1:inner_x2]
+        sat_roi = sat[:, inner_x1:inner_x2]
+        grad_roi = grad[:, inner_x1:inner_x2]
+        gy_roi = gy[:, inner_x1:inner_x2]
+
+        row_slice = small[:, inner_x1:inner_x2, :]
+        row_med = np.median(row_slice, axis=1).astype(np.float32)
+
+        dist_mask = np.abs(row_med - mask_bgr[None, :]).sum(axis=1)
+        blue_shift = (row_med[:, 0] - row_med[:, 2]) - mask_blue_shift
+
+        row_white_ratio = ((val_roi >= 238) & (sat_roi < 25)).mean(axis=1)
+        row_dark_ratio = (val_roi < 145).mean(axis=1)
+        row_color_ratio = (sat_roi > 32).mean(axis=1)
+        row_grad = grad_roi.mean(axis=1)
+        row_gy = gy_roi.mean(axis=1)
+
+        # 白底文档判断
+        cy1 = int(proc_h * 0.22)
+        cy2 = int(proc_h * 0.78)
+        if cy2 <= cy1:
+            cy1, cy2 = 0, proc_h
+        center_white = float(row_white_ratio[cy1:cy2].mean()) if cy2 > cy1 else 0.0
+        is_white_doc = center_white > 0.42
+
+        if is_white_doc:
+            ew = max(4, int((inner_x2 - inner_x1) * 0.12))
+            le_val = val[:, inner_x1:inner_x1 + ew]
+            re_val = val[:, inner_x2 - ew:inner_x2]
+            le_sat = sat[:, inner_x1:inner_x1 + ew]
+            re_sat = sat[:, inner_x2 - ew:inner_x2]
+            edge_white = (
+                ((le_val >= 236) & (le_sat < 25)).mean(axis=1) +
+                ((re_val >= 236) & (re_sat < 25)).mean(axis=1)
+            ) * 0.5
+            # 白纸行：左右边缘也是白的，即使中间有黑字或白色胶囊按钮
+            is_content_row = (edge_white > 0.55) | (row_white_ratio > 0.50)
+            is_bg_row = ~is_content_row
+        else:
+            # 照片模式：与外侧 UI 遮罩颜色接近且没有强内容 -> 背景
+            close_to_mask = (dist_mask < 11.0) & (np.abs(blue_shift) < 3.8)
+            photo_content = (
+                (dist_mask > 13.0) |
+                (np.abs(blue_shift) > 4.2) |
+                (row_dark_ratio > 0.05) |
+                (row_color_ratio > 0.05) |
+                (row_white_ratio > 0.35) |
+                (row_grad > 18.0)
+            )
+            is_bg_row = close_to_mask & (~photo_content)
+
+        # 4. 从画面中心向上、向下扫描连续背景行
+        cy = proc_h // 2
+        need = 4
+
+        # 向上
+        run = 0
+        y_top_p = 0
+        found_up = False
+        for idx in range(cy, -1, -1):
+            if is_bg_row[idx]:
+                run += 1
+                if run >= need:
+                    y_top_p = idx + run
+                    found_up = True
+                    break
+            else:
+                run = 0
+        if not found_up:
+            y_top_p = 0
+
+        # 向下
+        run = 0
+        y_bottom_p = proc_h
+        found_down = False
+        for idx in range(cy, proc_h):
+            if is_bg_row[idx]:
+                run += 1
+                if run >= need:
+                    y_bottom_p = idx - run + 1
+                    found_down = True
+                    break
+            else:
+                run = 0
+        if not found_down:
+            y_bottom_p = proc_h
+
+        # 5. 映射回原图并做边缘精修
+        x1 = int(round(x_left_p / scale))
+        x2 = int(round(x_right_p / scale))
+        y1 = int(round(y_top_p / scale))
+        y2 = int(round(y_bottom_p / scale))
+
+        x1 = max(0, min(W - 1, x1))
+        x2 = max(x1 + 1, min(W, x2))
+        y1 = max(0, min(H - 1, y1))
+        y2 = max(y1 + 1, min(H, y2))
+
+        # 全分辨率左右吸附
+        full_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        full_gx = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 1, 0, ksize=3))
+        full_gy = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 0, 1, ksize=3))
+
+        hy1 = max(0, y1 + int((y2 - y1) * 0.15))
+        hy2 = min(H, y2 - int((y2 - y1) * 0.15))
+        if hy2 <= hy1:
+            hy1, hy2 = y1, y2
+
+        sx1 = max(0, x1 - 15)
+        sx2 = min(W, x1 + 16)
+        if sx2 > sx1 and hy2 > hy1:
+            prof = full_gx[hy1:hy2, sx1:sx2].mean(axis=0)
+            peak_x1 = sx1 + int(np.argmax(prof))
+            if prof.max() > 5.0:
+                x1 = min(W - 2, peak_x1 + 1)
+
+        sx1 = max(0, x2 - 15)
+        sx2 = min(W, x2 + 16)
+        if sx2 > sx1 and hy2 > hy1:
+            prof = full_gx[hy1:hy2, sx1:sx2].mean(axis=0)
+            peak_x2 = sx1 + int(np.argmax(prof))
+            if prof.max() > 5.0:
+                x2 = max(x1 + 2, peak_x2 - 1)
+
+        wx1 = max(0, x1 + int((x2 - x1) * 0.10))
+        wx2 = min(W, x2 - int((x2 - x1) * 0.10))
+        if wx2 <= wx1:
+            wx1, wx2 = x1, x2
+
+        sy1 = max(0, y1 - 12)
+        sy2 = min(H, y1 + 13)
+        if sy2 > sy1 and wx2 > wx1:
+            prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
+            peak_y1 = sy1 + int(np.argmax(prof))
+            if prof.max() > 5.0:
+                y1 = min(H - 2, peak_y1 + 1)
+
+        sy1 = max(0, y2 - 12)
+        sy2 = min(H, y2 + 13)
+        if sy2 > sy1 and wx2 > wx1:
+            prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
+            peak_y2 = sy1 + int(np.argmax(prof))
+            if prof.max() > 5.0:
+                y2 = max(y1 + 2, peak_y2 - 1)
+
+        x1 = max(0, min(W - 1, x1))
+        y1 = max(0, min(H - 1, y1))
+        w = max(1, min(W - x1, x2 - x1))
+        h = max(1, min(H - y1, y2 - y1))
+        return x1, y1, w, h
 
     @staticmethod
     def save_with_quality(pil_img, out_path, fmt_label, quality):
