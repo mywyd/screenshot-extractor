@@ -502,7 +502,6 @@ class ScreenshotExtractorApp:
 
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        b_ch, g_ch, r_ch = cv2.split(small.astype(np.float32))
 
         gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
         gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
@@ -525,10 +524,10 @@ class ScreenshotExtractorApp:
             edge_pixels = np.concatenate(edge_strips, axis=0)
             mask_bgr = np.median(edge_pixels, axis=0).astype(np.float32)
         else:
-            mask_bgr = np.array([200.0, 200.0, 200.0], dtype=np.float32)
+            mask_bgr = np.array([205.0, 205.0, 205.0], dtype=np.float32)
         mask_blue_shift = float(mask_bgr[0] - mask_bgr[2])
 
-        # 2. 用中间高度带的竖直边缘找左右边界
+        # 2. 用竖直边缘定位左右边界，避免阴天天空被误判成背景
         y_band1 = int(proc_h * 0.18)
         y_band2 = int(proc_h * 0.82)
         if y_band2 <= y_band1:
@@ -562,7 +561,7 @@ class ScreenshotExtractorApp:
         if inner_x2 <= inner_x1:
             inner_x1, inner_x2 = x_left_p, x_right_p
 
-        # 3. 在内部宽度上分析每一行
+        # 3. 行特征分析
         val_roi = val[:, inner_x1:inner_x2]
         sat_roi = sat[:, inner_x1:inner_x2]
         grad_roi = grad[:, inner_x1:inner_x2]
@@ -575,10 +574,9 @@ class ScreenshotExtractorApp:
         blue_shift = (row_med[:, 0] - row_med[:, 2]) - mask_blue_shift
 
         row_white_ratio = ((val_roi >= 238) & (sat_roi < 25)).mean(axis=1)
-        row_dark_ratio = (val_roi < 145).mean(axis=1)
-        row_color_ratio = (sat_roi > 32).mean(axis=1)
+        row_very_dark_ratio = (val_roi < 100).mean(axis=1)
+        row_color_ratio = (sat_roi > 35).mean(axis=1)
         row_grad = grad_roi.mean(axis=1)
-        row_gy = gy_roi.mean(axis=1)
 
         # 白底文档判断
         cy1 = int(proc_h * 0.22)
@@ -598,27 +596,26 @@ class ScreenshotExtractorApp:
                 ((le_val >= 236) & (le_sat < 25)).mean(axis=1) +
                 ((re_val >= 236) & (re_sat < 25)).mean(axis=1)
             ) * 0.5
-            # 白纸行：左右边缘也是白的，即使中间有黑字或白色胶囊按钮
             is_content_row = (edge_white > 0.55) | (row_white_ratio > 0.50)
             is_bg_row = ~is_content_row
         else:
-            # 照片模式：与外侧 UI 遮罩颜色接近且没有强内容 -> 背景
-            close_to_mask = (dist_mask < 11.0) & (np.abs(blue_shift) < 3.8)
+            # 照片模式：只有真正强颜色/深暗部/纯白亮云/明显蓝偏才算内容
+            # 顶部淡化预览的牌坊是浅灰、低饱和、低梯度，不会被当成内容
             photo_content = (
-                (dist_mask > 13.0) |
-                (np.abs(blue_shift) > 4.2) |
-                (row_dark_ratio > 0.05) |
-                (row_color_ratio > 0.05) |
-                (row_white_ratio > 0.35) |
-                (row_grad > 18.0)
+                (dist_mask > 16.0) |
+                (np.abs(blue_shift) > 4.5) |
+                (row_color_ratio > 0.06) |
+                (row_very_dark_ratio > 0.04) |
+                (row_white_ratio > 0.28) |
+                (row_grad > 24.0)
             )
-            is_bg_row = close_to_mask & (~photo_content)
+            close_to_mask = (dist_mask < 15.0) & (np.abs(blue_shift) < 4.5)
+            is_bg_row = (~photo_content) & (close_to_mask | (row_grad < 16.0))
 
-        # 4. 从画面中心向上、向下扫描连续背景行
+        # 4. 从中心向上/向下扫描连续背景
         cy = proc_h // 2
         need = 4
 
-        # 向上
         run = 0
         y_top_p = 0
         found_up = False
@@ -634,7 +631,6 @@ class ScreenshotExtractorApp:
         if not found_up:
             y_top_p = 0
 
-        # 向下
         run = 0
         y_bottom_p = proc_h
         found_down = False
@@ -650,7 +646,7 @@ class ScreenshotExtractorApp:
         if not found_down:
             y_bottom_p = proc_h
 
-        # 5. 映射回原图并做边缘精修
+        # 5. 映射回原图
         x1 = int(round(x_left_p / scale))
         x2 = int(round(x_right_p / scale))
         y1 = int(round(y_top_p / scale))
@@ -661,7 +657,7 @@ class ScreenshotExtractorApp:
         y1 = max(0, min(H - 1, y1))
         y2 = max(y1 + 1, min(H, y2))
 
-        # 全分辨率左右吸附
+        # 全分辨率边缘精修（只做一维剖面，避免越界）
         full_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
         full_gx = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 1, 0, ksize=3))
         full_gy = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 0, 1, ksize=3))
@@ -671,20 +667,20 @@ class ScreenshotExtractorApp:
         if hy2 <= hy1:
             hy1, hy2 = y1, y2
 
-        sx1 = max(0, x1 - 15)
-        sx2 = min(W, x1 + 16)
+        sx1 = max(0, x1 - 12)
+        sx2 = min(W, x1 + 13)
         if sx2 > sx1 and hy2 > hy1:
             prof = full_gx[hy1:hy2, sx1:sx2].mean(axis=0)
-            peak_x1 = sx1 + int(np.argmax(prof))
-            if prof.max() > 5.0:
+            if prof.max() > 7.0:
+                peak_x1 = sx1 + int(np.argmax(prof))
                 x1 = min(W - 2, peak_x1 + 1)
 
-        sx1 = max(0, x2 - 15)
-        sx2 = min(W, x2 + 16)
+        sx1 = max(0, x2 - 12)
+        sx2 = min(W, x2 + 13)
         if sx2 > sx1 and hy2 > hy1:
             prof = full_gx[hy1:hy2, sx1:sx2].mean(axis=0)
-            peak_x2 = sx1 + int(np.argmax(prof))
-            if prof.max() > 5.0:
+            if prof.max() > 7.0:
+                peak_x2 = sx1 + int(np.argmax(prof))
                 x2 = max(x1 + 2, peak_x2 - 1)
 
         wx1 = max(0, x1 + int((x2 - x1) * 0.10))
@@ -692,24 +688,29 @@ class ScreenshotExtractorApp:
         if wx2 <= wx1:
             wx1, wx2 = x1, x2
 
-        sy1 = max(0, y1 - 12)
-        sy2 = min(H, y1 + 13)
+        sy1 = max(0, y1 - 10)
+        sy2 = min(H, y1 + 11)
         if sy2 > sy1 and wx2 > wx1:
             prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
-            peak_y1 = sy1 + int(np.argmax(prof))
-            if prof.max() > 5.0:
+            if prof.max() > 8.0:
+                peak_y1 = sy1 + int(np.argmax(prof))
                 y1 = min(H - 2, peak_y1 + 1)
 
-        sy1 = max(0, y2 - 12)
-        sy2 = min(H, y2 + 13)
+        sy1 = max(0, y2 - 10)
+        sy2 = min(H, y2 + 11)
         if sy2 > sy1 and wx2 > wx1:
             prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
-            peak_y2 = sy1 + int(np.argmax(prof))
-            if prof.max() > 5.0:
+            if prof.max() > 8.0:
+                peak_y2 = sy1 + int(np.argmax(prof))
                 y2 = max(y1 + 2, peak_y2 - 1)
 
-        x1 = max(0, min(W - 1, x1))
-        y1 = max(0, min(H - 1, y1))
+        # 轻微内缩，去掉 1~2px 抗锯齿灰边
+        inset = 1
+        x1 = min(max(0, x1 + inset), W - 2)
+        y1 = min(max(0, y1 + inset), H - 2)
+        x2 = max(x1 + 2, min(W, x2 - inset))
+        y2 = max(y1 + 2, min(H, y2 - inset))
+
         w = max(1, min(W - x1, x2 - x1))
         h = max(1, min(H - y1, y2 - y1))
         return x1, y1, w, h
