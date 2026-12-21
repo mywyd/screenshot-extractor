@@ -671,7 +671,6 @@ class ScreenshotExtractorApp:
             row_slice = small[:, inner_x1:inner_x2, :]
             row_med = np.median(row_slice, axis=1).astype(np.float32)
 
-            # 每通道平均差，避免三通道求和导致轻微灰阶变化被误判
             dist_per_ch = np.abs(row_med - mask_bgr[None, :]).mean(axis=1)
             blue_shift = (row_med[:, 0] - row_med[:, 2]) - mask_blue_shift
 
@@ -682,17 +681,38 @@ class ScreenshotExtractorApp:
             row_strong_grad = (grad_roi > 35).mean(axis=1)
             row_grad = grad_roi.mean(axis=1)
 
-            # 照片内容：强暗部、强彩色、真亮云、蓝天、强纹理、明显偏离遮罩
+            # 行中白色低纹理比例极高，且整体与外侧 UI 灰接近 -> 工具栏/胶囊按钮行
+            ui_pill_ratio = (
+                ((val_roi >= 242) & (sat_roi < 18) & (grad_roi < 12)).mean(axis=1)
+            )
+            row_sat_med = np.median(sat_roi, axis=1)
+            row_val_med = np.median(val_roi, axis=1)
+
+            toolbar_like = (
+                (ui_pill_ratio > 0.25) &
+                (row_sat_med < 22) &
+                (row_val_med > 190)
+            ) | (
+                (row_white_ratio > 0.55) &
+                (row_strong_grad < 0.03) &
+                (row_dark_ratio < 0.01) &
+                (row_color_ratio < 0.02)
+            )
+
             photo_content = (
                 (row_dark_ratio > 0.03) |
                 (row_color_ratio > 0.04) |
-                (row_white_ratio > 0.45) |
                 (row_blue_ratio > 0.30) |
                 (row_strong_grad > 0.06) |
                 (dist_per_ch > 22.0) |
-                (np.abs(blue_shift) > 6.5)
+                (np.abs(blue_shift) > 6.5) |
+                (
+                    (row_white_ratio > 0.45) &
+                    (row_strong_grad > 0.02) &
+                    (~toolbar_like)
+                )
             )
-            is_bg_row = (~photo_content) & ((dist_per_ch < 18.0) | (row_grad < 12.0))
+            is_bg_row = ((~photo_content) & ((dist_per_ch < 18.0) | (row_grad < 12.0))) | toolbar_like
 
             cym = proc_h // 2
             need = 4
