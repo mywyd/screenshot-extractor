@@ -681,7 +681,6 @@ class ScreenshotExtractorApp:
             row_strong_grad = (grad_roi > 35).mean(axis=1)
             row_grad = grad_roi.mean(axis=1)
 
-            # 行中白色低纹理比例极高，且整体与外侧 UI 灰接近 -> 工具栏/胶囊按钮行
             ui_pill_ratio = (
                 ((val_roi >= 242) & (sat_roi < 18) & (grad_roi < 12)).mean(axis=1)
             )
@@ -699,7 +698,18 @@ class ScreenshotExtractorApp:
                 (row_color_ratio < 0.02)
             )
 
-            photo_content = (
+            # 顶部内容判定：不把低纹理亮天空/浅色标题区当成工具栏
+            top_photo_content = (
+                (row_dark_ratio > 0.025) |
+                (row_color_ratio > 0.035) |
+                (row_blue_ratio > 0.25) |
+                (row_strong_grad > 0.045) |
+                (dist_per_ch > 19.0) |
+                (np.abs(blue_shift) > 5.5)
+            )
+
+            # 底部内容判定：保留 toolbar_like 以便裁掉白色胶囊按钮工具栏
+            bottom_photo_content = (
                 (row_dark_ratio > 0.03) |
                 (row_color_ratio > 0.04) |
                 (row_blue_ratio > 0.30) |
@@ -712,7 +722,9 @@ class ScreenshotExtractorApp:
                     (~toolbar_like)
                 )
             )
-            is_bg_row = ((~photo_content) & ((dist_per_ch < 18.0) | (row_grad < 12.0))) | toolbar_like
+
+            is_bg_top = (~top_photo_content) & ((dist_per_ch < 16.0) | (row_grad < 10.0))
+            is_bg_bottom = ((~bottom_photo_content) & ((dist_per_ch < 18.0) | (row_grad < 12.0))) | toolbar_like
 
             cym = proc_h // 2
             need = 4
@@ -721,7 +733,7 @@ class ScreenshotExtractorApp:
             run = 0
             found_up = False
             for idx in range(cym, -1, -1):
-                if is_bg_row[idx]:
+                if is_bg_top[idx]:
                     run += 1
                     if run >= need:
                         y_top_p = idx + run
@@ -736,7 +748,7 @@ class ScreenshotExtractorApp:
             run = 0
             found_down = False
             for idx in range(cym, proc_h):
-                if is_bg_row[idx]:
+                if is_bg_bottom[idx]:
                     run += 1
                     if run >= need:
                         y_bottom_p = idx - run + 1
