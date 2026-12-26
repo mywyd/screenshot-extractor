@@ -590,7 +590,6 @@ class ScreenshotExtractorApp:
             )
             fg_photo = (~is_canvas_pix).astype(np.float32)
 
-            # 严格纯白画布匹配：用于识别比主图窄的顶部/底部淡化预览
             pure_canvas_pix = (
                 (diff_bg < 12.0) &
                 (val >= 238.0) &
@@ -598,7 +597,6 @@ class ScreenshotExtractorApp:
                 (grad <= 10.0)
             )
 
-            # 判断白底黑字文档
             cy1 = int(proc_h * 0.22)
             cy2 = int(proc_h * 0.78)
             cx1 = int(proc_w * 0.20)
@@ -702,7 +700,6 @@ class ScreenshotExtractorApp:
                 core_color = (sat[:, in_x1:in_x2] > 28.0).mean(axis=1)
                 core_deep_dark = (val[:, in_x1:in_x2] < 95.0).mean(axis=1)
 
-                # 左右侧带如果是严格纯白画布（淡化预览比主图窄的特征），无论中心彩色多少都判为 UI 行
                 is_ui_row = (
                     (side_pure > 0.58) |
                     (
@@ -730,15 +727,18 @@ class ScreenshotExtractorApp:
                 photo_score = core_color + core_deep_dark + (1.0 - core_light)
                 anchor = ay1 + int(np.argmax(photo_score[ay1:ay2]))
 
-                need = 2
-
+                # 向上扫描：遇到单行纯白侧带间隙立即停止，避免跨过窄间隙带入顶部淡预览
                 y_top_p = 0
-                run = 0
                 found_up = False
+                run = 0
                 for idx in range(anchor, -1, -1):
+                    if side_pure[idx] > 0.52:
+                        y_top_p = idx + 1
+                        found_up = True
+                        break
                     if is_ui_row[idx]:
                         run += 1
-                        if run >= need:
+                        if run >= 2:
                             y_top_p = idx + run
                             found_up = True
                             break
@@ -747,6 +747,8 @@ class ScreenshotExtractorApp:
                 if not found_up:
                     y_top_p = 0
 
+                # 向下扫描保持上一版有效逻辑
+                need = 2
                 y_bottom_p = proc_h
                 run = 0
                 found_down = False
@@ -778,6 +780,7 @@ class ScreenshotExtractorApp:
             y1 = max(0, min(H - 1, y1))
             y2 = max(y1 + 1, min(H, y2))
 
+            # 全分辨率精修
             full_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
             full_gx = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 1, 0, ksize=3))
             full_gy = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 0, 1, ksize=3))
@@ -808,14 +811,16 @@ class ScreenshotExtractorApp:
             if wx2 <= wx1:
                 wx1, wx2 = x1, x2
 
-            sy1 = max(0, y1 - 10)
-            sy2 = min(H, y1 + 11)
+            # 顶部精修窗口收紧到 ±4px，防止被上方淡预览的强边缘吸走
+            sy1 = max(0, y1 - 4)
+            sy2 = min(H, y1 + 5)
             if sy2 > sy1 and wx2 > wx1:
                 prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
                 if prof.max() > 6.0:
                     peak_y1 = sy1 + int(np.argmax(prof))
                     y1 = min(H - 2, peak_y1 + 1)
 
+            # 底部精修保持上一版有效方式
             sy1 = max(0, y2 - 8)
             sy2 = min(H, y2 + 2)
             if sy2 > sy1 and wx2 > wx1:
