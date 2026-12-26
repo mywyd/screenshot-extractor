@@ -590,13 +590,6 @@ class ScreenshotExtractorApp:
             )
             fg_photo = (~is_canvas_pix).astype(np.float32)
 
-            pure_canvas_pix = (
-                (diff_bg < 12.0) &
-                (val >= 238.0) &
-                (sat <= 12.0) &
-                (grad <= 10.0)
-            )
-
             cy1 = int(proc_h * 0.22)
             cy2 = int(proc_h * 0.78)
             cx1 = int(proc_w * 0.20)
@@ -682,34 +675,28 @@ class ScreenshotExtractorApp:
                 if in_x2 <= in_x1:
                     in_x1, in_x2 = x_left_p, x_right_p
 
+                # 中性白/浅灰阴影像素（排除暖米色墙面 B-R 偏大、排除蓝帽彩色）
                 ui_light_pix = (
-                    (sat <= 20.0) &
-                    (val >= 180.0) &
-                    (np.abs(B - R) <= 10.0)
+                    (sat <= 22.0) &
+                    (val >= 175.0) &
+                    (np.abs(B - R) <= 12.0)
                 )
 
-                left_light = ui_light_pix[:, s1:s2].mean(axis=1)
-                right_light = ui_light_pix[:, s3:s4].mean(axis=1)
-                side_light = (left_light + right_light) * 0.5
-
-                left_pure = pure_canvas_pix[:, s1:s2].mean(axis=1)
-                right_pure = pure_canvas_pix[:, s3:s4].mean(axis=1)
-                side_pure = (left_pure + right_pure) * 0.5
+                left_ui = ui_light_pix[:, s1:s2].mean(axis=1)
+                right_ui = ui_light_pix[:, s3:s4].mean(axis=1)
+                side_ui = (left_ui + right_ui) * 0.5
 
                 core_light = ui_light_pix[:, in_x1:in_x2].mean(axis=1)
                 core_color = (sat[:, in_x1:in_x2] > 28.0).mean(axis=1)
                 core_deep_dark = (val[:, in_x1:in_x2] < 95.0).mean(axis=1)
 
+                # 核心判据：主图左右 3%~11% 条带若是中性白/浅灰，说明这一行已经不在主图跨度内
+                # （顶部淡化预览比主图窄，左右条带必为白画布；主图顶部是暖色墙+蓝帽，side_ui 很低）
                 is_ui_row = (
-                    (side_pure > 0.58) |
+                    (side_ui > 0.55) |
                     (
                         (core_light > 0.50) &
-                        (side_light > 0.42) &
-                        (core_color < 0.08) &
-                        (core_deep_dark < 0.06)
-                    ) |
-                    (
-                        (side_light > 0.62) &
+                        (side_ui > 0.42) &
                         (core_color < 0.08) &
                         (core_deep_dark < 0.06)
                     ) |
@@ -727,15 +714,11 @@ class ScreenshotExtractorApp:
                 photo_score = core_color + core_deep_dark + (1.0 - core_light)
                 anchor = ay1 + int(np.argmax(photo_score[ay1:ay2]))
 
-                # 向上扫描：遇到单行纯白侧带间隙立即停止，避免跨过窄间隙带入顶部淡预览
+                # 向上扫描：连续 2 行 UI/侧带白即停
                 y_top_p = 0
-                found_up = False
                 run = 0
+                found_up = False
                 for idx in range(anchor, -1, -1):
-                    if side_pure[idx] > 0.52:
-                        y_top_p = idx + 1
-                        found_up = True
-                        break
                     if is_ui_row[idx]:
                         run += 1
                         if run >= 2:
@@ -747,15 +730,14 @@ class ScreenshotExtractorApp:
                 if not found_up:
                     y_top_p = 0
 
-                # 向下扫描保持上一版有效逻辑
-                need = 2
+                # 向下扫描：保持上一版有效逻辑
                 y_bottom_p = proc_h
                 run = 0
                 found_down = False
                 for idx in range(anchor, proc_h):
                     if is_ui_row[idx]:
                         run += 1
-                        if run >= need:
+                        if run >= 2:
                             y_bottom_p = idx - run + 1
                             found_down = True
                             break
@@ -811,7 +793,6 @@ class ScreenshotExtractorApp:
             if wx2 <= wx1:
                 wx1, wx2 = x1, x2
 
-            # 顶部精修窗口收紧到 ±4px，防止被上方淡预览的强边缘吸走
             sy1 = max(0, y1 - 4)
             sy2 = min(H, y1 + 5)
             if sy2 > sy1 and wx2 > wx1:
@@ -820,7 +801,6 @@ class ScreenshotExtractorApp:
                     peak_y1 = sy1 + int(np.argmax(prof))
                     y1 = min(H - 2, peak_y1 + 1)
 
-            # 底部精修保持上一版有效方式
             sy1 = max(0, y2 - 8)
             sy2 = min(H, y2 + 2)
             if sy2 > sy1 and wx2 > wx1:
