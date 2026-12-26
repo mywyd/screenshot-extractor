@@ -578,11 +578,12 @@ class ScreenshotExtractorApp:
         # =========================================================
         # 新版 PC 微信纯白/浅白图片查看器
         # =========================================================
-        if mask_val > 218.0 and mask_sat < 28.0:
+        if mask_val > 232.0 and mask_sat < 26.0:
             small_f = small.astype(np.float32)
             diff_bg = np.abs(small_f - mask_bgr[None, None, :]).mean(axis=2)
+            B = small_f[:, :, 0]
+            R = small_f[:, :, 2]
 
-            # 白/浅灰 UI 画布与阴影像素
             is_canvas_pix = (
                 ((val >= 225.0) & (sat <= 16.0) & (grad <= 14.0)) |
                 ((diff_bg < 18.0) & (sat <= 16.0) & (grad <= 14.0))
@@ -620,7 +621,7 @@ class ScreenshotExtractorApp:
                     x_left_p, x_right_p = int(proc_w * 0.08), int(proc_w * 0.92)
                     y_top_p, y_bottom_p = cy1, cy2
             else:
-                # 1. 中段高度带定位主图左右跨度
+                # 1. 中段高度带定位主图左右跨度（已验证稳定）
                 my1 = int(proc_h * 0.34)
                 my2 = int(proc_h * 0.66)
                 if my2 <= my1:
@@ -662,103 +663,89 @@ class ScreenshotExtractorApp:
 
                 span_w = max(1, x_right_p - x_left_p)
 
-                # 2. 上下边界判定：严格识别浅灰蒙层上的稀疏文字行
+                # 2. 上下边界：用主图左右侧条带是否为“中性浅色 UI”来判定
                 s1 = x_left_p + int(span_w * 0.03)
-                s2 = x_left_p + int(span_w * 0.10)
-                s3 = x_right_p - int(span_w * 0.10)
-                s4 = x_right_p - int(span_w * 0.03)
-                if s2 <= s1:
-                    s1, s2 = x_left_p, x_left_p + max(2, span_w // 12)
-                if s4 <= s3:
-                    s3, s4 = x_right_p - max(2, span_w // 12), x_right_p
+                s2 = max(s1 + 2, x_left_p + int(span_w * 0.11))
+                s3 = min(x_right_p - 2, x_right_p - int(span_w * 0.11))
+                s4 = max(s3 + 2, x_right_p - int(span_w * 0.03))
+                s2 = min(s2, x_right_p)
+                s3 = max(s3, x_left_p)
 
                 in_x1 = x_left_p + int(span_w * 0.12)
                 in_x2 = x_right_p - int(span_w * 0.12)
                 if in_x2 <= in_x1:
                     in_x1, in_x2 = x_left_p, x_right_p
 
-                left_photo = fg_photo[:, s1:s2].mean(axis=1)
-                right_photo = fg_photo[:, s3:s4].mean(axis=1)
-                side_photo = (left_photo + right_photo) * 0.5
-
-                core_photo = fg_photo[:, in_x1:in_x2].mean(axis=1)
-                core_sat = sat[:, in_x1:in_x2]
-                core_val = val[:, in_x1:in_x2]
-                core_grad = grad[:, in_x1:in_x2]
-
-                core_color_ratio = (core_sat > 28.0).mean(axis=1)
-                core_dark_ratio = (core_val < 125.0).mean(axis=1)
-                core_flat_light = (
-                    (core_sat <= 18.0) & (core_val >= 185.0) & (core_grad <= 20.0)
-                ).mean(axis=1)
-                core_text_ratio = (
-                    (core_val >= 105.0) & (core_val < 185.0) & (core_sat <= 18.0)
-                ).mean(axis=1)
-
-                # 浅灰蒙层+稀疏文字/工具栏行
-                is_text_or_ui_row = (
-                    (core_flat_light > 0.56) &
-                    (core_color_ratio < 0.055) &
-                    (core_dark_ratio < 0.14)
-                ) | (
-                    (core_color_ratio < 0.035) &
-                    (core_dark_ratio < 0.03) &
-                    (core_text_ratio > 0.01) &
-                    (core_text_ratio < 0.32) &
-                    (core_flat_light > 0.45)
+                # 中性浅色 UI 像素：低饱和、较亮、RGB 接近中性、低梯度（白画布/浅灰蒙层/工具栏底）
+                neutral_light = (
+                    (sat <= 16.0) &
+                    (val >= 170.0) &
+                    (np.abs(B - R) <= 8.0) &
+                    (grad <= 16.0)
                 )
 
-                core_color_dark = ((core_sat > 22.0) | (core_val < 140.0)).mean(axis=1)
+                left_neutral = neutral_light[:, s1:s2].mean(axis=1)
+                right_neutral = neutral_light[:, s3:s4].mean(axis=1)
+                side_neutral = (left_neutral + right_neutral) * 0.5
 
-                is_main_row = (
-                    (core_photo > 0.40) &
-                    (side_photo > 0.22) &
-                    ((core_color_dark > 0.08) | (core_photo > 0.55)) &
-                    (~is_text_or_ui_row)
+                core_neutral = neutral_light[:, in_x1:in_x2].mean(axis=1)
+                core_color = (sat[:, in_x1:in_x2] > 25.0).mean(axis=1)
+                core_dark = (val[:, in_x1:in_x2] < 135.0).mean(axis=1)
+
+                # UI/文字/淡预览行：
+                # - 左右侧条带几乎全为中性白/灰（预览更窄、文字区域左右空白/灰卡片）
+                # - 或内部也几乎全为中性白灰且只有稀疏文字，无彩色/大片暗部
+                is_ui_row = (
+                    (side_neutral > 0.62) |
+                    ((core_neutral > 0.68) & (core_color < 0.05) & (core_dark < 0.06))
                 )
+                is_photo_row = ~is_ui_row
 
-                # 从中心向上扫描
-                cym = proc_h // 2
+                # 选照片内部锚点，避免中心恰好落在浅色物体上
+                ay1 = int(proc_h * 0.30)
+                ay2 = int(proc_h * 0.70)
+                if ay2 <= ay1:
+                    ay1, ay2 = 0, proc_h
+                score_photo = (1.0 - side_neutral) + (1.0 - core_neutral)
+                anchor = ay1 + int(np.argmax(score_photo[ay1:ay2]))
+
+                need = 2
+
                 y_top_p = 0
-                false_run = 0
-                started = False
-                for idx in range(cym, -1, -1):
-                    if is_main_row[idx]:
-                        started = True
-                        false_run = 0
-                        y_top_p = idx
+                run = 0
+                found_up = False
+                for idx in range(anchor, -1, -1):
+                    if is_ui_row[idx]:
+                        run += 1
+                        if run >= need:
+                            y_top_p = idx + run
+                            found_up = True
+                            break
                     else:
-                        if started:
-                            false_run += 1
-                            if false_run >= 2:
-                                y_top_p = idx + false_run
-                                break
-                        else:
-                            y_top_p = idx
+                        run = 0
+                if not found_up:
+                    y_top_p = 0
 
-                # 从中心向下扫描：连续 2 行非主图立即停止
                 y_bottom_p = proc_h
-                false_run = 0
-                started = False
-                for idx in range(cym, proc_h):
-                    if is_main_row[idx]:
-                        started = True
-                        false_run = 0
-                        y_bottom_p = idx + 1
+                run = 0
+                found_down = False
+                for idx in range(anchor, proc_h):
+                    if is_ui_row[idx]:
+                        run += 1
+                        if run >= need:
+                            y_bottom_p = idx - run + 1
+                            found_down = True
+                            break
                     else:
-                        if started:
-                            false_run += 1
-                            if false_run >= 2:
-                                y_bottom_p = idx - (false_run - 1)
-                                break
-                        else:
-                            y_bottom_p = idx + 1
+                        run = 0
+                if not found_down:
+                    y_bottom_p = proc_h
 
-                if y_bottom_p - y_top_p < proc_h * 0.25:
-                    is_main_row = (core_photo > 0.52) & (side_photo > 0.15) & (~is_text_or_ui_row)
-                    y_top_p, y_bottom_p = cls.longest_true_run(
-                        is_main_row, bridge_gap=1, anchor=cym
-                    )
+                # 修剪边缘 1~2 行残影
+                while y_top_p < y_bottom_p - 2 and is_ui_row[y_top_p]:
+                    y_top_p += 1
+                while y_bottom_p > y_top_p + 2 and is_ui_row[y_bottom_p - 1]:
+                    y_bottom_p -= 1
 
             x1 = int(round(x_left_p / scale))
             x2 = int(round(x_right_p / scale))
@@ -770,6 +757,7 @@ class ScreenshotExtractorApp:
             y1 = max(0, min(H - 1, y1))
             y2 = max(y1 + 1, min(H, y2))
 
+            # 全分辨率直边精修
             full_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
             full_gx = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 1, 0, ksize=3))
             full_gy = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 0, 1, ksize=3))
@@ -808,7 +796,6 @@ class ScreenshotExtractorApp:
                     peak_y1 = sy1 + int(np.argmax(prof))
                     y1 = min(H - 2, peak_y1 + 1)
 
-            # 底部吸附窗口收紧，避免被下方文字/工具栏边缘拉下去
             sy1 = max(0, y2 - 8)
             sy2 = min(H, y2 + 5)
             if sy2 > sy1 and wx2 > wx1:
@@ -817,6 +804,7 @@ class ScreenshotExtractorApp:
                     peak_y2 = sy1 + int(np.argmax(prof))
                     y2 = max(y1 + 2, min(y2 + 2, peak_y2 - 1))
 
+            # 内缩去掉圆角/投影抗锯齿，保留最大矩形区域
             inset_x = max(2, int(W * 0.0015))
             inset_y = max(2, int(H * 0.0015))
             x1 = min(max(0, x1 + inset_x), W - 2)
