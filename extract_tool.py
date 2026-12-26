@@ -540,6 +540,147 @@ class ScreenshotExtractorApp:
         return max(runs, key=lambda r: r[1] - r[0])
 
     @classmethod
+    def try_extract_white_card(cls, small, hsv, gray, grad):
+        proc_h, proc_w = small.shape[:2]
+        sat = hsv[:, :, 1].astype(np.float32)
+        val = hsv[:, :, 2].astype(np.float32)
+
+        pure_white = (val >= 246.0) & (sat <= 10.0)
+        cy1, cy2 = int(proc_h * 0.15), int(proc_h * 0.85)
+        cx1, cx2 = int(proc_w * 0.12), int(proc_w * 0.88)
+        if cy2 <= cy1 or cx2 <= cx1:
+            return None
+
+        white_frac = float(pure_white[cy1:cy2, cx1:cx2].mean())
+        if white_frac < 0.28:
+            return None
+
+        strong = (sat > 22.0) | (val < 165.0)
+        strong_u8 = strong.astype(np.uint8) * 255
+
+        k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        s_open = cv2.morphologyEx(strong_u8, cv2.MORPH_OPEN, k_open)
+
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+        s_close = cv2.morphologyEx(s_open, cv2.MORPH_CLOSE, k_close)
+
+        contours, _ = cv2.findContours(s_close, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        total_area = float(proc_w * proc_h)
+        best = None
+        best_score = -1.0
+
+        for cnt in contours:
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            ratio = (bw * bh) / total_area
+            if ratio < 0.02:
+                continue
+            if bw < proc_w * 0.25 or bh < proc_h * 0.15:
+                continue
+
+            cx = (bx + bw / 2.0) / proc_w
+            cy = (by + bh / 2.0) / proc_h
+            center_dist = abs(cx - 0.5) + abs(cy - 0.5)
+
+            sub_sat = sat[by:by + bh, bx:bx + bw]
+            color_ratio = float((sub_sat > 22.0).mean())
+            if color_ratio < 0.04:
+                continue
+
+            score = ratio * (1.0 + color_ratio) - center_dist * 0.5
+            if score > best_score:
+                best_score = score
+                best = (bx, by, bw, bh)
+
+        if best is None:
+            return None
+
+        bx, by, bw, bh = best
+        bx1, by1, bx2, by2 = bx, by, bx + bw, by + bh
+
+        if (bx2 - bx1) > proc_w * 0.92 or (by2 - by1) > proc_h * 0.92:
+            return None
+
+        ink = ((val < 248.0) | (sat > 9.0)).astype(np.uint8)
+        k_ink = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        ink_close = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, k_ink)
+
+        ym1 = by1 + int(bh * 0.20)
+        ym2 = by2 - int(bh * 0.20)
+        if ym2 <= ym1:
+            ym1, ym2 = by1, by2
+
+        col_ink = ink_close[ym1:ym2, :].mean(axis=0)
+        max_expand_x = int(proc_w * 0.16)
+
+        # 向左：先跨过卡片内部白边距，再找阴影边界
+        left = bx1
+        c = bx1 - 1
+        while c > max(0, bx1 - max_expand_x) and col_ink[c] > 0.10:
+            c -= 1
+        while c > max(0, bx1 - max_expand_x):
+            if col_ink[c] > 0.18:
+                left = c
+                break
+            c -= 1
+        else:
+            left = max(0, bx1 - int(proc_w * 0.04))
+
+        # 向右
+        right = bx2
+        c = bx2
+        while c < min(proc_w - 1, bx2 + max_expand_x) and col_ink[c] > 0.10:
+            c += 1
+        while c < min(proc_w - 1, bx2 + max_expand_x):
+            if col_ink[c] > 0.18:
+                right = c
+                break
+            c += 1
+        else:
+            right = min(proc_w - 1, bx2 + int(proc_w * 0.04))
+
+        xm1 = bx1 + int(bw * 0.25)
+        xm2 = bx2 - int(bw * 0.25)
+        if xm2 <= xm1:
+            xm1, xm2 = bx1, bx2
+
+        row_ink = ink_close[:, xm1:xm2].mean(axis=1)
+        max_expand_y = int(proc_h * 0.16)
+
+        # 向上
+        top = by1
+        r = by1 - 1
+        while r > max(0, by1 - max_expand_y) and row_ink[r] > 0.10:
+            r -= 1
+        while r > max(0, by1 - max_expand_y):
+            if row_ink[r] > 0.15:
+                top = r
+                break
+            r -= 1
+        else:
+            top = max(0, by1 - int(proc_h * 0.04))
+
+        # 向下
+        bottom = by2
+        r = by2
+        while r < min(proc_h - 1, by2 + max_expand_y) and row_ink[r] > 0.10:
+            r += 1
+        while r < min(proc_h - 1, by2 + max_expand_y):
+            if row_ink[r] > 0.15:
+                bottom = r
+                break
+            r += 1
+        else:
+            bottom = min(proc_h - 1, by2 + int(proc_h * 0.04))
+
+        if right - left < proc_w * 0.35 or bottom - top < proc_h * 0.25:
+            left = max(0, bx1 - int(proc_w * 0.03))
+            right = min(proc_w - 1, bx2 + int(proc_w * 0.03))
+            top = max(0, by1 - int(proc_h * 0.03))
+            bottom = min(proc_h - 1, by2 + int(proc_h * 0.03))
+
+        return int(left), int(top), int(right), int(bottom)
+
+    @classmethod
     def extract_main_embedded(cls, img):
         H, W = img.shape[:2]
         if H < 20 or W < 20:
@@ -590,62 +731,12 @@ class ScreenshotExtractorApp:
             )
             fg_photo = (~is_canvas_pix).astype(np.float32)
 
-            card_detected = False
-            x_left_p = 0
-            y_top_p = 0
-            x_right_p = proc_w
-            y_bottom_p = proc_h
+            card_box = cls.try_extract_white_card(small, hsv, gray, grad)
+            card_detected = card_box is not None
 
-            # ---------- 新增：白底卡片/插画/文档整体检测 ----------
-            if mask_val < 251.0:
-                card_white = (
-                    (val >= min(253.0, mask_val + 4.0)) &
-                    (sat <= 8.0) &
-                    (np.abs(B - R) <= 6.0)
-                )
-                card_region = (fg_photo > 0.5) | card_white
-
-                reg_u8 = (card_region.astype(np.uint8)) * 255
-                k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
-                reg_open = cv2.morphologyEx(reg_u8, cv2.MORPH_OPEN, k_open)
-                k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-                reg_clean = cv2.morphologyEx(reg_open, cv2.MORPH_CLOSE, k_close)
-
-                contours, _ = cv2.findContours(reg_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                best_card = None
-                best_score = -1.0
-                total_area = float(proc_w * proc_h)
-
-                for cnt in contours:
-                    bx, by, bw, bh = cv2.boundingRect(cnt)
-                    area_ratio = (bw * bh) / total_area
-                    if area_ratio < 0.12 or area_ratio > 0.96:
-                        continue
-                    if bw < proc_w * 0.35 or bh < proc_h * 0.25:
-                        continue
-
-                    cx1, cy1 = bx, by
-                    cx2, cy2 = bx + bw, by + bh
-                    if not (cx1 <= proc_w * 0.55 and cx2 >= proc_w * 0.45 and
-                            cy1 <= proc_h * 0.55 and cy2 >= proc_h * 0.45):
-                        continue
-
-                    center_dist = abs((cx1 + cx2) / 2.0 / proc_w - 0.5) + abs((cy1 + cy2) / 2.0 / proc_h - 0.5)
-                    score = area_ratio - center_dist * 0.5
-                    if score > best_score:
-                        best_score = score
-                        best_card = (cx1, cy1, cx2, cy2)
-
-                if best_card is not None:
-                    cx1, cy1, cx2, cy2 = best_card
-                    white_ratio = float(card_white[cy1:cy2, cx1:cx2].mean())
-                    # 主卡片内部有大量白色留白 => 白底插画/卡片/文档
-                    if white_ratio > 0.20 and (cx2 - cx1) >= proc_w * 0.35 and (cy2 - cy1) >= proc_h * 0.25:
-                        x_left_p, y_top_p, x_right_p, y_bottom_p = cx1, cy1, cx2, cy2
-                        card_detected = True
-
-            if not card_detected:
-                # ---------- 保留上一版已验证有效的满幅照片/白底文档逻辑 ----------
+            if card_detected:
+                x_left_p, y_top_p, x_right_p, y_bottom_p = card_box
+            else:
                 cy1 = int(proc_h * 0.22)
                 cy2 = int(proc_h * 0.78)
                 cx1 = int(proc_w * 0.20)
@@ -842,8 +933,8 @@ class ScreenshotExtractorApp:
             if wx2 <= wx1:
                 wx1, wx2 = x1, x2
 
-            sy1 = max(0, y1 - 4)
-            sy2 = min(H, y1 + 5)
+            sy1 = max(0, y1 - 8)
+            sy2 = min(H, y1 + 9)
             if sy2 > sy1 and wx2 > wx1:
                 prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
                 if prof.max() > 6.0:
@@ -851,12 +942,12 @@ class ScreenshotExtractorApp:
                     y1 = min(H - 2, peak_y1 + 1)
 
             sy1 = max(0, y2 - 8)
-            sy2 = min(H, y2 + 2)
+            sy2 = min(H, y2 + 9)
             if sy2 > sy1 and wx2 > wx1:
                 prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
                 if prof.max() > 6.0:
                     peak_y2 = sy1 + int(np.argmax(prof))
-                    y2 = max(y1 + 2, min(y2, peak_y2 - 1))
+                    y2 = max(y1 + 2, peak_y2 - 1)
 
             inset_x = max(2, int(W * 0.0015))
             inset_y = max(2, int(H * 0.0015))
