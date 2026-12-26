@@ -612,7 +612,7 @@ class ScreenshotExtractorApp:
         col_ink = ink_close[ym1:ym2, :].mean(axis=0)
         max_expand_x = int(proc_w * 0.16)
 
-        # 向左：先跨过卡片内部白边距，再找阴影边界
+        # 向左找卡片左边界/阴影
         left = bx1
         c = bx1 - 1
         while c > max(0, bx1 - max_expand_x) and col_ink[c] > 0.10:
@@ -625,7 +625,7 @@ class ScreenshotExtractorApp:
         else:
             left = max(0, bx1 - int(proc_w * 0.04))
 
-        # 向右
+        # 向右找卡片右边界/阴影
         right = bx2
         c = bx2
         while c < min(proc_w - 1, bx2 + max_expand_x) and col_ink[c] > 0.10:
@@ -638,39 +638,51 @@ class ScreenshotExtractorApp:
         else:
             right = min(proc_w - 1, bx2 + int(proc_w * 0.04))
 
-        xm1 = bx1 + int(bw * 0.25)
-        xm2 = bx2 - int(bw * 0.25)
-        if xm2 <= xm1:
-            xm1, xm2 = bx1, bx2
+        left = max(0, min(proc_w - 2, int(left)))
+        right = max(left + 2, min(proc_w - 1, int(right)))
 
-        row_ink = ink_close[:, xm1:xm2].mean(axis=1)
-        max_expand_y = int(proc_h * 0.16)
+        # 用卡片左右侧带（5%~20%）判断上下卡片边缘/阴影，避开中间文章文字和窄淡预览
+        cw = max(1, right - left)
+        lb1 = left + max(2, int(cw * 0.05))
+        lb2 = left + max(4, int(cw * 0.20))
+        rb1 = right - max(4, int(cw * 0.20))
+        rb2 = right - max(2, int(cw * 0.05))
+        if lb2 <= lb1:
+            lb1, lb2 = left, min(right, left + max(2, cw // 8))
+        if rb2 <= rb1:
+            rb1, rb2 = max(left, right - max(2, cw // 8)), right
+        lb2 = min(proc_w, max(lb1 + 1, lb2))
+        rb1 = max(0, min(rb2 - 1, rb1))
 
-        # 向上
-        top = by1
+        left_side_ink = ink_close[:, lb1:lb2].mean(axis=1)
+        right_side_ink = ink_close[:, rb1:rb2].mean(axis=1)
+        side_ink_row = (left_side_ink + right_side_ink) * 0.5
+
+        max_expand_y = int(proc_h * 0.12)
+
+        # 向上：先跨过卡片内部白边距，再穿过卡片顶部边缘/阴影带
+        limit_up = max(0, by1 - max_expand_y)
         r = by1 - 1
-        while r > max(0, by1 - max_expand_y) and row_ink[r] > 0.10:
+        while r > limit_up and side_ink_row[r] < 0.12:
             r -= 1
-        while r > max(0, by1 - max_expand_y):
-            if row_ink[r] > 0.15:
-                top = r
-                break
-            r -= 1
+        if r <= limit_up:
+            top = max(0, by1 - int(proc_h * 0.03))
         else:
-            top = max(0, by1 - int(proc_h * 0.04))
+            while r > limit_up and side_ink_row[r] >= 0.08:
+                r -= 1
+            top = max(0, r + 1)
 
-        # 向下
-        bottom = by2
+        # 向下：先跨过卡片内部白边距，再穿过卡片底边/阴影带，阴影结束即停
+        limit_down = min(proc_h - 1, by2 + max_expand_y)
         r = by2
-        while r < min(proc_h - 1, by2 + max_expand_y) and row_ink[r] > 0.10:
+        while r < limit_down and side_ink_row[r] < 0.12:
             r += 1
-        while r < min(proc_h - 1, by2 + max_expand_y):
-            if row_ink[r] > 0.15:
-                bottom = r
-                break
-            r += 1
+        if r >= limit_down:
+            bottom = min(proc_h - 1, by2 + int(proc_h * 0.03))
         else:
-            bottom = min(proc_h - 1, by2 + int(proc_h * 0.04))
+            while r < limit_down and side_ink_row[r] >= 0.08:
+                r += 1
+            bottom = min(proc_h - 1, r)
 
         if right - left < proc_w * 0.35 or bottom - top < proc_h * 0.25:
             left = max(0, bx1 - int(proc_w * 0.03))
@@ -928,26 +940,51 @@ class ScreenshotExtractorApp:
                     peak_x2 = sx1 + int(np.argmax(prof))
                     x2 = max(x1 + 2, peak_x2 - 1)
 
-            wx1 = max(0, x1 + int((x2 - x1) * 0.12))
-            wx2 = min(W, x2 - int((x2 - x1) * 0.12))
-            if wx2 <= wx1:
-                wx1, wx2 = x1, x2
+            if card_detected:
+                # 卡片模式上下精修只用左右侧带，避开中间文章文字
+                cw_full = max(1, x2 - x1)
+                lx1 = x1 + max(2, int(cw_full * 0.05))
+                lx2 = x1 + max(4, int(cw_full * 0.20))
+                rx1 = x2 - max(4, int(cw_full * 0.20))
+                rx2 = x2 - max(2, int(cw_full * 0.05))
+                if lx2 > lx1 and rx2 > rx1:
+                    prof_v = (full_gy[:, lx1:lx2].mean(axis=1) + full_gy[:, rx1:rx2].mean(axis=1)) * 0.5
+                    sy1 = max(0, y1 - 5)
+                    sy2 = min(H, y1 + 6)
+                    if sy2 > sy1:
+                        p = prof_v[sy1:sy2]
+                        if p.max() > 5.0:
+                            peak_y1 = sy1 + int(np.argmax(p))
+                            y1 = min(H - 2, peak_y1 + 1)
 
-            sy1 = max(0, y1 - 8)
-            sy2 = min(H, y1 + 9)
-            if sy2 > sy1 and wx2 > wx1:
-                prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
-                if prof.max() > 6.0:
-                    peak_y1 = sy1 + int(np.argmax(prof))
-                    y1 = min(H - 2, peak_y1 + 1)
+                    sy1 = max(0, y2 - 6)
+                    sy2 = min(H, y2 + 4)
+                    if sy2 > sy1:
+                        p = prof_v[sy1:sy2]
+                        if p.max() > 5.0:
+                            peak_y2 = sy1 + int(np.argmax(p))
+                            y2 = max(y1 + 2, min(y2, peak_y2 - 1))
+            else:
+                wx1 = max(0, x1 + int((x2 - x1) * 0.12))
+                wx2 = min(W, x2 - int((x2 - x1) * 0.12))
+                if wx2 <= wx1:
+                    wx1, wx2 = x1, x2
 
-            sy1 = max(0, y2 - 8)
-            sy2 = min(H, y2 + 9)
-            if sy2 > sy1 and wx2 > wx1:
-                prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
-                if prof.max() > 6.0:
-                    peak_y2 = sy1 + int(np.argmax(prof))
-                    y2 = max(y1 + 2, peak_y2 - 1)
+                sy1 = max(0, y1 - 8)
+                sy2 = min(H, y1 + 9)
+                if sy2 > sy1 and wx2 > wx1:
+                    prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
+                    if prof.max() > 6.0:
+                        peak_y1 = sy1 + int(np.argmax(prof))
+                        y1 = min(H - 2, peak_y1 + 1)
+
+                sy1 = max(0, y2 - 8)
+                sy2 = min(H, y2 + 9)
+                if sy2 > sy1 and wx2 > wx1:
+                    prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
+                    if prof.max() > 6.0:
+                        peak_y2 = sy1 + int(np.argmax(prof))
+                        y2 = max(y1 + 2, peak_y2 - 1)
 
             inset_x = max(2, int(W * 0.0015))
             inset_y = max(2, int(H * 0.0015))
