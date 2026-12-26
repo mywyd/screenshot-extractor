@@ -564,7 +564,7 @@ class ScreenshotExtractorApp:
         if white_frac < 0.26:
             return None
 
-        # 关键：只选高饱和或深色主插画，淡化预览被白色冲淡，饱和低、亮度高，会被排除
+        # 只取高饱和或深色主插画，自动排除顶部淡化预览
         strong = (sat > 30.0) | (val < 130.0)
         strong_u8 = strong.astype(np.uint8) * 255
 
@@ -609,9 +609,16 @@ class ScreenshotExtractorApp:
         if (bx2 - bx1) > proc_w * 0.92 or (by2 - by1) > proc_h * 0.92:
             return None
 
-        ref_white = max(244.0, float(np.percentile(val[by1:by2, bx1:bx2], 90)))
+        # 自适应纯白参考值
+        sub_val = val[by1:by2, bx1:bx2]
+        sub_sat = sat[by1:by2, bx1:bx2]
+        white_vals = sub_val[(sub_val >= 235.0) & (sub_sat <= 14.0)]
+        if white_vals.size > 100:
+            ref_white = float(np.median(white_vals))
+        else:
+            ref_white = 250.0
 
-        # 左右边界（沿用已验证方法）
+        # 左右边界：两步扫描（先进入白色边距，再找卡片边缘阴影）
         ym1 = by1 + int(bh * 0.20)
         ym2 = by2 - int(bh * 0.20)
         if ym2 <= ym1:
@@ -620,33 +627,54 @@ class ScreenshotExtractorApp:
         max_exp_x = int(proc_w * 0.16)
         col_val = val[ym1:ym2, :].mean(axis=0)
         col_gx = gx[ym1:ym2, :].mean(axis=0)
-        col_white = ((val[ym1:ym2, :] >= ref_white - 4.0) & (sat[ym1:ym2, :] <= 12.0)).mean(axis=0)
+        col_white = ((val[ym1:ym2, :] >= ref_white - 5.0) & (sat[ym1:ym2, :] <= 12.0)).mean(axis=0)
 
-        def is_col_edge(c):
-            return (col_val[c] < ref_white - 4.0) or (col_gx[c] > 4.5) or (col_white[c] < 0.68)
+        def find_left_edge(start_x):
+            lim = max(0, start_x - max_exp_x)
+            c = max(0, start_x - 1)
+            skip_lim = max(lim, start_x - int(proc_w * 0.15))
+            entered = False
+            while c > skip_lim:
+                if col_white[c] > 0.65 and col_val[c] >= ref_white - 6.0 and col_gx[c] < 4.5:
+                    entered = True
+                    break
+                c -= 1
+            if not entered:
+                return max(0, start_x - int(proc_w * 0.04))
+            while c > lim:
+                cond = (col_val[c] < ref_white - 3.0) or (col_gx[c] > 3.5) or (col_white[c] < 0.65)
+                if cond:
+                    if c - 1 > lim and (
+                        (col_val[c - 1] < ref_white - 2.5) or (col_gx[c - 1] > 3.0) or (col_white[c - 1] < 0.68)
+                    ):
+                        return c
+                c -= 1
+            return max(0, start_x - int(proc_w * 0.04))
 
-        left = bx1
-        c = max(0, bx1 - 2)
-        lim_l = max(0, bx1 - max_exp_x)
-        while c > lim_l and not is_col_edge(c):
-            c -= 1
-        if c > lim_l:
-            left = c + 1
-        else:
-            left = max(0, bx1 - int(proc_w * 0.04))
+        def find_right_edge(start_x):
+            lim = min(proc_w - 1, start_x + max_exp_x)
+            c = min(proc_w - 1, start_x + 1)
+            skip_lim = min(lim, start_x + int(proc_w * 0.15))
+            entered = False
+            while c < skip_lim:
+                if col_white[c] > 0.65 and col_val[c] >= ref_white - 6.0 and col_gx[c] < 4.5:
+                    entered = True
+                    break
+                c += 1
+            if not entered:
+                return min(proc_w - 1, start_x + int(proc_w * 0.04))
+            while c < lim:
+                cond = (col_val[c] < ref_white - 3.0) or (col_gx[c] > 3.5) or (col_white[c] < 0.65)
+                if cond:
+                    if c + 1 < lim and (
+                        (col_val[c + 1] < ref_white - 2.5) or (col_gx[c + 1] > 3.0) or (col_white[c + 1] < 0.68)
+                    ):
+                        return c
+                c += 1
+            return min(proc_w - 1, start_x + int(proc_w * 0.04))
 
-        right = bx2
-        c = min(proc_w - 1, bx2 + 1)
-        lim_r = min(proc_w - 1, bx2 + max_exp_x)
-        while c < lim_r and not is_col_edge(c):
-            c += 1
-        if c < lim_r:
-            right = c
-        else:
-            right = min(proc_w - 1, bx2 + int(proc_w * 0.04))
-
-        left = max(0, min(proc_w - 2, int(left)))
-        right = max(left + 2, min(proc_w - 1, int(right)))
+        left = max(0, min(proc_w - 2, int(find_left_edge(bx1))))
+        right = max(left + 2, min(proc_w - 1, int(find_right_edge(bx2))))
 
         # 映射回原图
         inv = 1.0 / scale
@@ -660,35 +688,43 @@ class ScreenshotExtractorApp:
         iy1 = max(0, min(H - 2, iy1))
         iy2 = max(iy1 + 2, min(H, iy2))
 
-        # 原图全分辨率：用卡片最外侧窄条带找上下阴影线
+        # 全分辨率上下边界：在插画与卡片边缘之间的白色边距内找阴影线
         full_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
         full_gy = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 0, 1, ksize=3))
 
         fw = max(1, fx2 - fx1)
-        pad_x_left = max(0, bx1 * inv - fx1)
-        pad_x_right = max(0, fx2 - bx2 * inv)
-        pad_est = int(round(max(pad_x_left, pad_x_right) * 0.85))
-        pad_est = max(10, min(pad_est, int(H * 0.12)))
+        ilim1 = int(round(bx1 * inv))
+        ilim2 = int(round(bx2 * inv))
 
-        # 窄侧带：距卡片左右边缘 1.2%~3.5% 宽，避开插画、预览和文章文字
         bw_narrow = max(4, int(fw * 0.023))
-        b1x1 = min(W - 2, fx1 + max(3, int(fw * 0.012)))
-        b1x2 = min(W, b1x1 + bw_narrow)
-        b2x2 = max(2, fx2 - max(3, int(fw * 0.012)))
-        b2x1 = max(0, b2x2 - bw_narrow)
+
+        # 左侧窄带放在 fx1 ~ ilim1 之间的白色边距内
+        if ilim1 - fx1 > 14:
+            b1x1 = min(ilim1 - 8, fx1 + max(3, int(fw * 0.012)))
+            b1x2 = min(ilim1 - 2, b1x1 + bw_narrow)
+        else:
+            b1x1 = min(W - 2, fx1 + 2)
+            b1x2 = min(W, b1x1 + bw_narrow)
+
+        # 右侧窄带放在 ilim2 ~ fx2 之间的白色边距内
+        if fx2 - ilim2 > 14:
+            b2x2 = max(ilim2 + 8, fx2 - max(3, int(fw * 0.012)))
+            b2x1 = max(ilim2 + 2, b2x2 - bw_narrow)
+        else:
+            b2x2 = max(2, fx2 - 2)
+            b2x1 = max(0, b2x2 - bw_narrow)
 
         if b1x2 <= b1x1 + 1:
-            b1x1, b1x2 = fx1, min(W, fx1 + max(2, bw_narrow))
+            b1x1, b1x2 = max(0, fx1), min(W, fx1 + max(2, bw_narrow))
         if b2x2 <= b2x1 + 1:
-            b2x1, b2x2 = max(0, fx2 - max(2, bw_narrow)), fx2
+            b2x1, b2x2 = max(0, fx2 - max(2, bw_narrow)), min(W, fx2)
 
-        # 防止条带碰到插画：若插画边距太小，把条带压到插画外侧与卡片边之间
-        if bx1 * inv - fx1 > 8:
-            ilim = int(round(bx1 * inv))
-            b1x2 = min(b1x2, max(b1x1 + 2, ilim - 2))
-        if fx2 - bx2 * inv > 8:
-            ilim = int(round(bx2 * inv))
-            b2x1 = max(b2x1, min(b2x2 - 2, ilim + 2))
+        b1x2 = min(W, max(b1x1 + 1, b1x2))
+        b2x1 = max(0, min(W - 1, b2x1))
+        b2x2 = min(W, max(b2x1 + 1, b2x2))
+
+        pad_est = int(round(max(fx1 if False else 20, (fx2 - ilim2) * 0.85)))
+        pad_est = max(10, min(pad_est, int(H * 0.12)))
 
         band_val = (full_gray[:, b1x1:b1x2].mean(axis=1) + full_gray[:, b2x1:b2x2].mean(axis=1)) * 0.5
         band_gy = (full_gy[:, b1x1:b1x2].mean(axis=1) + full_gy[:, b2x1:b2x2].mean(axis=1)) * 0.5
@@ -700,18 +736,19 @@ class ScreenshotExtractorApp:
         base_white = float(np.percentile(band_val_s[max(0, iy1 - max(10, pad_est // 2)):min(H, iy2 + max(10, pad_est // 2))], 90))
         base_white = max(base_white, 248.0)
 
-        # 顶部阴影搜索：从插画顶向上
+        # 顶部阴影
         top = None
-        up_limit = max(0, iy1 - int(H * 0.18))
+        up_limit = max(0, iy1 - int(H * 0.16))
         search_bottom = max(0, iy1 - 1)
-        # 先跳过插画上紧邻的纯白边距，再找第一条阴影/边缘线
+        gy_region_u = band_gy_s[up_limit:search_bottom + 1]
+        gy_thr_u = max(1.8, float(np.percentile(gy_region_u, 85))) if gy_region_u.size > 0 else 1.8
+
         r = search_bottom
         while r > up_limit:
-            cond = (band_gy_s[r] > max(1.8, np.percentile(band_gy_s[up_limit:search_bottom + 1], 85))) or (band_val_s[r] < base_white - 1.6)
+            cond = (band_gy_s[r] > gy_thr_u) or (band_val_s[r] < base_white - 1.6)
             if cond:
-                # 连续 2 行确认
                 if r - 1 >= up_limit and (
-                    (band_gy_s[r - 1] > 1.5) or (band_val_s[r - 1] < base_white - 1.4)
+                    (band_gy_s[r - 1] > max(1.5, gy_thr_u * 0.85)) or (band_val_s[r - 1] < base_white - 1.4)
                 ):
                     top = r
                     break
@@ -720,15 +757,18 @@ class ScreenshotExtractorApp:
         if top is None:
             top = max(0, iy1 - pad_est)
 
-        # 底部阴影搜索：从插画底向下
+        # 底部阴影
         bottom = None
-        down_limit = min(H - 1, iy2 + int(H * 0.18))
+        down_limit = min(H - 1, iy2 + int(H * 0.16))
+        gy_region_d = band_gy_s[iy2:down_limit + 1]
+        gy_thr_d = max(1.8, float(np.percentile(gy_region_d, 85))) if gy_region_d.size > 0 else 1.8
+
         r = min(H - 1, iy2 + 1)
         while r < down_limit:
-            cond = (band_gy_s[r] > max(1.8, np.percentile(band_gy_s[iy2:down_limit + 1], 85))) or (band_val_s[r] < base_white - 1.6)
+            cond = (band_gy_s[r] > gy_thr_d) or (band_val_s[r] < base_white - 1.6)
             if cond:
                 if r + 1 < down_limit and (
-                    (band_gy_s[r + 1] > 1.5) or (band_val_s[r + 1] < base_white - 1.4)
+                    (band_gy_s[r + 1] > max(1.5, gy_thr_d * 0.85)) or (band_val_s[r + 1] < base_white - 1.4)
                 ):
                     bottom = r + 1
                     break
@@ -742,11 +782,9 @@ class ScreenshotExtractorApp:
         if bottom < iy2:
             bottom = min(H, iy2 + pad_est // 2)
 
-        # 防止把上方淡化预览包进来：顶部与插画之间的白边距超过估算上限时，回退到估算
         if iy1 - top > pad_est * 1.8 + 10:
             top = max(0, iy1 - pad_est)
 
-        # 防止把下方文字包进来
         if bottom - iy2 > pad_est * 1.8 + 10:
             bottom = min(H - 1, iy2 + pad_est)
 
@@ -755,7 +793,7 @@ class ScreenshotExtractorApp:
         y1 = max(0, top)
         y2 = max(y1 + 2, min(H, bottom))
 
-        # 仅内缩 2px 去圆角/阴影毛边，保留最大卡片区域
+        # 内缩 2px 去圆角/阴影毛边，保留最大卡片区域
         inset = 2
         x1 = min(max(0, x1 + inset), W - 2)
         y1 = min(max(0, y1 + inset), H - 2)
@@ -787,7 +825,6 @@ class ScreenshotExtractorApp:
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
-        # 从左右中段边距采样背景
         ly1 = int(proc_h * 0.25)
         ly2 = int(proc_h * 0.75)
         if ly2 <= ly1:
@@ -802,9 +839,7 @@ class ScreenshotExtractorApp:
         mask_sat = float(cv2.cvtColor(np.uint8([[mask_bgr]]), cv2.COLOR_BGR2HSV)[0, 0, 1])
         mask_blue = float(mask_bgr[0] - mask_bgr[2])
 
-        # =========================================================
         # 新版 PC 微信纯白/浅白图片查看器
-        # =========================================================
         if mask_val > 232.0 and mask_sat < 26.0:
             white_card = cls.extract_white_card_full(img)
             if white_card is not None:
@@ -1044,9 +1079,7 @@ class ScreenshotExtractorApp:
             h = max(1, min(H - y1, y2 - y1))
             return x1, y1, w, h
 
-        # =========================================================
         # 旧版灰色遮罩样式：严格保持 v1.0.12 已验证逻辑
-        # =========================================================
         y_band1 = int(proc_h * 0.18)
         y_band2 = int(proc_h * 0.82)
         if y_band2 <= y_band1:
