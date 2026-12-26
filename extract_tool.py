@@ -590,6 +590,14 @@ class ScreenshotExtractorApp:
             )
             fg_photo = (~is_canvas_pix).astype(np.float32)
 
+            # 严格纯白画布匹配：用于识别比主图窄的顶部/底部淡化预览
+            pure_canvas_pix = (
+                (diff_bg < 12.0) &
+                (val >= 238.0) &
+                (sat <= 12.0) &
+                (grad <= 10.0)
+            )
+
             # 判断白底黑字文档
             cy1 = int(proc_h * 0.22)
             cy2 = int(proc_h * 0.78)
@@ -621,7 +629,7 @@ class ScreenshotExtractorApp:
                     x_left_p, x_right_p = int(proc_w * 0.08), int(proc_w * 0.92)
                     y_top_p, y_bottom_p = cy1, cy2
             else:
-                # 1. 中段高度带定位主图左右跨度（已验证稳定）
+                # 1. 中段高度带定位主图左右跨度
                 my1 = int(proc_h * 0.34)
                 my2 = int(proc_h * 0.66)
                 if my2 <= my1:
@@ -663,7 +671,7 @@ class ScreenshotExtractorApp:
 
                 span_w = max(1, x_right_p - x_left_p)
 
-                # 2. 上下边界：忽略文字细笔画梯度，直接按浅色中性背景占比 + 彩色/深暗部占比判定
+                # 2. 上下边界判定
                 s1 = x_left_p + int(span_w * 0.03)
                 s2 = max(s1 + 2, x_left_p + int(span_w * 0.11))
                 s3 = min(x_right_p - 2, x_right_p - int(span_w * 0.11))
@@ -676,7 +684,6 @@ class ScreenshotExtractorApp:
                 if in_x2 <= in_x1:
                     in_x1, in_x2 = x_left_p, x_right_p
 
-                # 中性浅色像素（不含梯度限制），能覆盖白画布、浅灰蒙层、灰底文字行的背景
                 ui_light_pix = (
                     (sat <= 20.0) &
                     (val >= 180.0) &
@@ -687,12 +694,17 @@ class ScreenshotExtractorApp:
                 right_light = ui_light_pix[:, s3:s4].mean(axis=1)
                 side_light = (left_light + right_light) * 0.5
 
+                left_pure = pure_canvas_pix[:, s1:s2].mean(axis=1)
+                right_pure = pure_canvas_pix[:, s3:s4].mean(axis=1)
+                side_pure = (left_pure + right_pure) * 0.5
+
                 core_light = ui_light_pix[:, in_x1:in_x2].mean(axis=1)
                 core_color = (sat[:, in_x1:in_x2] > 28.0).mean(axis=1)
                 core_deep_dark = (val[:, in_x1:in_x2] < 95.0).mean(axis=1)
 
-                # UI/文字/淡预览行：浅色中性背景多、几乎没有彩色和深暗部
+                # 左右侧带如果是严格纯白画布（淡化预览比主图窄的特征），无论中心彩色多少都判为 UI 行
                 is_ui_row = (
+                    (side_pure > 0.58) |
                     (
                         (core_light > 0.50) &
                         (side_light > 0.42) &
@@ -711,7 +723,6 @@ class ScreenshotExtractorApp:
                     )
                 )
 
-                # 锚点选在画面中段最像照片的行
                 ay1 = int(proc_h * 0.30)
                 ay2 = int(proc_h * 0.70)
                 if ay2 <= ay1:
@@ -751,17 +762,9 @@ class ScreenshotExtractorApp:
                 if not found_down:
                     y_bottom_p = proc_h
 
-                # 底部兜底：从找到的底边继续向下修剪残余浅色文字/灰底行
-                while y_bottom_p < proc_h and y_bottom_p > anchor:
-                    if is_ui_row[y_bottom_p]:
-                        y_bottom_p += 1
-                    else:
-                        break
-                # 若底部仍包含 UI 行，从下往上剥离（只剥离下方连续 UI 行）
                 while y_bottom_p > anchor + 10 and is_ui_row[y_bottom_p - 1]:
                     y_bottom_p -= 1
 
-                # 修剪顶部残影
                 while y_top_p < y_bottom_p - 2 and is_ui_row[y_top_p]:
                     y_top_p += 1
 
@@ -775,7 +778,6 @@ class ScreenshotExtractorApp:
             y1 = max(0, min(H - 1, y1))
             y2 = max(y1 + 1, min(H, y2))
 
-            # 全分辨率直边精修
             full_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
             full_gx = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 1, 0, ksize=3))
             full_gy = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 0, 1, ksize=3))
@@ -814,7 +816,6 @@ class ScreenshotExtractorApp:
                     peak_y1 = sy1 + int(np.argmax(prof))
                     y1 = min(H - 2, peak_y1 + 1)
 
-            # 底部只向上吸附，禁止再向下拉入文字行
             sy1 = max(0, y2 - 8)
             sy2 = min(H, y2 + 2)
             if sy2 > sy1 and wx2 > wx1:
@@ -823,7 +824,6 @@ class ScreenshotExtractorApp:
                     peak_y2 = sy1 + int(np.argmax(prof))
                     y2 = max(y1 + 2, min(y2, peak_y2 - 1))
 
-            # 内缩去掉圆角/投影抗锯齿，输出圆角照片的最大外切矩形
             inset_x = max(2, int(W * 0.0015))
             inset_y = max(2, int(H * 0.0015))
             x1 = min(max(0, x1 + inset_x), W - 2)
