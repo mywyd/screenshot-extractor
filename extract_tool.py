@@ -548,13 +548,10 @@ class ScreenshotExtractorApp:
         small = cv2.resize(img, (proc_w, proc_h), interpolation=cv2.INTER_AREA)
 
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
-
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
-        pure_white = (val >= 244.0) & (sat <= 12.0)
+        pure_white = (val >= 242.0) & (sat <= 12.0)
         cy1, cy2 = int(proc_h * 0.15), int(proc_h * 0.85)
         cx1, cx2 = int(proc_w * 0.12), int(proc_w * 0.88)
         if cy2 <= cy1 or cx2 <= cx1:
@@ -564,14 +561,14 @@ class ScreenshotExtractorApp:
         if white_frac < 0.26:
             return None
 
-        # 主体强内容轮廓：用于确定大致区域，自动排除顶部淡化预览
-        strong = (sat > 30.0) | (val < 130.0)
+        # 主插画核心
+        strong = (sat > 28.0) | (val < 155.0)
         strong_u8 = strong.astype(np.uint8) * 255
 
         k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
         s_open = cv2.morphologyEx(strong_u8, cv2.MORPH_OPEN, k_open)
 
-        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
         s_close = cv2.morphologyEx(s_open, cv2.MORPH_CLOSE, k_close)
 
         contours, _ = cv2.findContours(s_close, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -584,7 +581,7 @@ class ScreenshotExtractorApp:
             ratio = (bw * bh) / total_area
             if ratio < 0.03:
                 continue
-            if bw < proc_w * 0.25 or bh < proc_h * 0.15:
+            if bw < proc_w * 0.22 or bh < proc_h * 0.15:
                 continue
 
             cx = (bx + bw / 2.0) / proc_w
@@ -593,7 +590,7 @@ class ScreenshotExtractorApp:
 
             sub_sat = sat[by:by + bh, bx:bx + bw]
             color_ratio = float((sub_sat > 25.0).mean())
-            if color_ratio < 0.04:
+            if color_ratio < 0.03:
                 continue
 
             score = ratio * (1.0 + color_ratio) - center_dist * 0.5
@@ -605,211 +602,123 @@ class ScreenshotExtractorApp:
             return None
 
         bx, by, bw, bh = best
-        bx1, by1, bx2, by2 = bx, by, bx + bw, by + bh
-        if (bx2 - bx1) > proc_w * 0.92 or (by2 - by1) > proc_h * 0.92:
+        bx1, by1 = int(bx), int(by)
+        bx2, by2 = int(bx + bw), int(by + bh)
+
+        # 顶部找黑色导管用深色；左右/底部用彩色或深色，排除灰色文字
+        dark_pix = (val < 185.0)
+        content_pix = (sat > 18.0) | (val < 165.0)
+
+        # 向上找黑色导管顶端
+        top_p = by1
+        gap = 0
+        max_up = max(0, by1 - int(proc_h * 0.22))
+        scan_x1 = max(0, bx1 + int(bw * 0.05))
+        scan_x2 = min(proc_w, bx2 - int(bw * 0.05))
+        if scan_x2 <= scan_x1:
+            scan_x1, scan_x2 = bx1, bx2
+
+        for r in range(by1 - 1, max_up - 1, -1):
+            if dark_pix[r, scan_x1:scan_x2].mean() > 0.0015:
+                top_p = r
+                gap = 0
+            else:
+                gap += 1
+                if gap >= 4:
+                    break
+
+        # 向下找肺/机器底部
+        bottom_p = by2
+        gap = 0
+        max_down = min(proc_h - 1, by2 + int(proc_h * 0.18))
+        for r in range(by2 + 1, max_down + 1):
+            if content_pix[r, scan_x1:scan_x2].mean() > 0.002:
+                bottom_p = r + 1
+                gap = 0
+            else:
+                gap += 1
+                if gap >= 4:
+                    break
+
+        # 左右找浅绿标签
+        v1 = max(0, min(proc_h - 1, top_p + int((bottom_p - top_p) * 0.05)))
+        v2 = max(v1 + 1, min(proc_h, bottom_p - int((bottom_p - top_p) * 0.05)))
+        if v2 <= v1:
+            v1, v2 = max(0, top_p), min(proc_h, bottom_p)
+
+        left_p = bx1
+        gap = 0
+        max_left = max(0, bx1 - int(proc_w * 0.18))
+        for c in range(bx1 - 1, max_left - 1, -1):
+            if content_pix[v1:v2, c].mean() > 0.002:
+                left_p = c
+                gap = 0
+            else:
+                gap += 1
+                if gap >= 5:
+                    break
+
+        right_p = bx2
+        gap = 0
+        max_right = min(proc_w - 1, bx2 + int(proc_w * 0.18))
+        for c in range(bx2, max_right + 1):
+            if content_pix[v1:v2, c].mean() > 0.002:
+                right_p = c + 1
+                gap = 0
+            else:
+                gap += 1
+                if gap >= 5:
+                    break
+
+        # 只加最多 1.5% 的严格纯白边距，碰到阴影/灰底/文字即停
+        pad_x_max = int(proc_w * 0.015)
+        pad_y_max = int(proc_h * 0.015)
+        pure_white_strict = (val >= 244.0) & (sat <= 10.0)
+
+        add_l = 0
+        for c in range(left_p - 1, max(-1, left_p - 1 - pad_x_max), -1):
+            if c >= 0 and pure_white_strict[v1:v2, c].mean() > 0.90:
+                add_l += 1
+            else:
+                break
+        add_r = 0
+        for c in range(right_p, min(proc_w, right_p + pad_x_max)):
+            if pure_white_strict[v1:v2, c].mean() > 0.90:
+                add_r += 1
+            else:
+                break
+
+        add_t = 0
+        for r in range(top_p - 1, max(-1, top_p - 1 - pad_y_max), -1):
+            if r >= 0 and pure_white_strict[r, scan_x1:scan_x2].mean() > 0.90:
+                add_t += 1
+            else:
+                break
+        add_b = 0
+        for r in range(bottom_p, min(proc_h, bottom_p + pad_y_max)):
+            if pure_white_strict[r, scan_x1:scan_x2].mean() > 0.90:
+                add_b += 1
+            else:
+                break
+
+        left_p = max(0, left_p - add_l)
+        right_p = min(proc_w, right_p + add_r)
+        top_p = max(0, top_p - add_t)
+        bottom_p = min(proc_h, bottom_p + add_b)
+
+        if right_p - left_p < proc_w * 0.20 or bottom_p - top_p < proc_h * 0.15:
             return None
 
-        # 内部纯白参考值
-        sub_val = val[by1:by2, bx1:bx2]
-        sub_sat = sat[by1:by2, bx1:bx2]
-        white_vals = sub_val[(sub_val >= 235.0) & (sub_sat <= 14.0)]
-        ref_white = float(np.median(white_vals)) if white_vals.size > 100 else 250.0
-        ref_white = max(ref_white, 244.0)
-
-        # 粗定内容左右范围：包含浅绿标签“采集标本”
-        search_l = max(0, bx1 - int(proc_w * 0.18))
-        search_r = min(proc_w - 1, bx2 + int(proc_w * 0.18))
-        search_t = max(0, by1 - int(proc_h * 0.12))
-        search_b = min(proc_h - 1, by2 + int(proc_h * 0.12))
-
-        non_white = (sat > 12.0) | (val < ref_white - 5.0)
-        roi_nw = non_white[search_t:search_b + 1, search_l:search_r + 1]
-
-        col_has = roi_nw.mean(axis=0) > 0.004
-        xs = np.where(col_has)[0]
-        if len(xs) > 0:
-            content_x1 = search_l + int(xs[0])
-            content_x2 = search_l + int(xs[-1]) + 1
-        else:
-            content_x1, content_x2 = bx1, bx2
-
-        # 左右边界：从内容包围盒向外跨白边距，找卡片直边/阴影
-        ym1 = max(0, by1 + int(bh * 0.20))
-        ym2 = min(proc_h, by2 - int(bh * 0.20))
-        if ym2 <= ym1:
-            ym1, ym2 = by1, by2
-
-        col_val = val[ym1:ym2, :].mean(axis=0)
-        col_gx = gx[ym1:ym2, :].mean(axis=0)
-        col_white = ((val[ym1:ym2, :] >= ref_white - 5.0) & (sat[ym1:ym2, :] <= 12.0)).mean(axis=0)
-
-        def is_col_edge(c):
-            return (col_val[c] < ref_white - 3.0) or (col_gx[c] > 3.5) or (col_white[c] < 0.65)
-
-        max_exp_x = int(proc_w * 0.16)
-
-        def find_left(start_x):
-            lim = max(0, start_x - max_exp_x)
-            c = max(0, start_x - 1)
-            entered = False
-            while c > lim:
-                if col_white[c] > 0.60 and col_val[c] >= ref_white - 6.0 and col_gx[c] < 4.5:
-                    entered = True
-                    break
-                c -= 1
-            if not entered:
-                return max(0, start_x - int(proc_w * 0.04))
-            while c > lim:
-                if is_col_edge(c):
-                    if c - 1 > lim and (
-                        col_val[c - 1] < ref_white - 2.5 or col_gx[c - 1] > 3.0 or col_white[c - 1] < 0.68
-                    ):
-                        return c
-                c -= 1
-            return lim
-
-        def find_right(start_x):
-            lim = min(proc_w - 1, start_x + max_exp_x)
-            c = min(proc_w - 1, start_x)
-            entered = False
-            while c < lim:
-                if col_white[c] > 0.60 and col_val[c] >= ref_white - 6.0 and col_gx[c] < 4.5:
-                    entered = True
-                    break
-                c += 1
-            if not entered:
-                return min(proc_w - 1, start_x + int(proc_w * 0.04))
-            while c < lim:
-                if is_col_edge(c):
-                    if c + 1 < lim and (
-                        col_val[c + 1] < ref_white - 2.5 or col_gx[c + 1] > 3.0 or col_white[c + 1] < 0.68
-                    ):
-                        return c
-                c += 1
-            return lim
-
-        left = max(0, min(proc_w - 2, int(find_left(content_x1))))
-        right = max(left + 2, min(proc_w - 1, int(find_right(content_x2))))
-
-        # 缩放图左右再内收 2px，去掉阴影外沿
-        left = min(proc_w - 2, left + 2)
-        right = max(left + 2, right - 2)
-
         inv = 1.0 / scale
-        fx1 = int(round(left * inv))
-        fx2 = int(round(right * inv))
+        x1 = int(round(left_p * inv))
+        x2 = int(round(right_p * inv))
+        y1 = int(round(top_p * inv))
+        y2 = int(round(bottom_p * inv))
 
-        fx1 = max(0, min(W - 2, fx1))
-        fx2 = max(fx1 + 2, min(W, fx2))
-
-        full_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        full_gy = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 0, 1, ksize=3))
-
-        fw = max(1, fx2 - fx1)
-        bw_narrow = max(6, int(fw * 0.022))
-
-        # 窄带放在卡片左右最外侧内侧，避开中间插画/预览/文章文字
-        b1x1 = min(W - 2, fx1 + max(4, int(fw * 0.015)))
-        b1x2 = min(W, b1x1 + bw_narrow)
-        b2x2 = max(2, fx2 - max(4, int(fw * 0.015)))
-        b2x1 = max(0, b2x2 - bw_narrow)
-
-        if b1x2 <= b1x1 + 1:
-            b1x1, b1x2 = fx1, min(W, fx1 + max(4, bw_narrow))
-        if b2x2 <= b2x1 + 1:
-            b2x1, b2x2 = max(0, fx2 - max(4, bw_narrow)), fx2
-
-        band_val = (full_gray[:, b1x1:b1x2].mean(axis=1) + full_gray[:, b2x1:b2x2].mean(axis=1)) * 0.5
-        band_gy = (full_gy[:, b1x1:b1x2].mean(axis=1) + full_gy[:, b2x1:b2x2].mean(axis=1)) * 0.5
-
-        k_s = np.ones(5, dtype=np.float32) / 5.0
-        band_val_s = np.convolve(band_val, k_s, mode="same")
-        band_gy_s = np.convolve(band_gy, k_s, mode="same")
-
-        base_white = float(np.percentile(band_val_s[int(H * 0.15):int(H * 0.85)], 90))
-        base_white = max(base_white, 248.0)
-
-        # 找主插画内容上下极值：顶部用深色像素 val<150，黑色弯管必含，淡预览不含
-        hsv_full = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        val_full = hsv_full[:, :, 2]
-        sat_full = hsv_full[:, :, 1]
-
-        ref_iy = int(round(by1 * inv))
-        sy1 = max(int(H * 0.04), ref_iy - int(H * 0.30))
-        sy2 = min(H - 1, ref_iy + int(H * 0.60))
-
-        dark_top_mask = (val_full[sy1:sy2 + 1, fx1:fx2] < 150)
-        rows_top = np.where(dark_top_mask.mean(axis=1) > 0.001)[0]
-        if len(rows_top) > 0:
-            content_y1 = sy1 + int(rows_top[0])
-        else:
-            content_y1 = int(round(by1 * inv))
-
-        # 底部内容极值用深色或高饱和，肺底橙色/红色可覆盖
-        sy3 = max(0, content_y1)
-        sy4 = min(H - 1, ref_iy + int(H * 0.75))
-        core_bottom_mask = (val_full[sy3:sy4 + 1, fx1:fx2] < 170) | (sat_full[sy3:sy4 + 1, fx1:fx2] > 45)
-        rows_bottom = np.where(core_bottom_mask.mean(axis=1) > 0.001)[0]
-        if len(rows_bottom) > 0:
-            content_y2 = sy3 + int(rows_bottom[-1]) + 1
-        else:
-            content_y2 = int(round(by2 * inv))
-
-        # 顶部：从 content_y1 向上找到第一条水平阴影线，放开窗口，避免切弯管
-        top = None
-        r = max(0, content_y1 - 1)
-        up_limit = max(0, content_y1 - int(H * 0.20))
-        gy_region_u = band_gy_s[up_limit:content_y1 + 1]
-        gy_thr_u = max(1.2, float(np.percentile(gy_region_u, 75))) if gy_region_u.size > 0 else 1.2
-
-        while r > up_limit:
-            cond = (band_val_s[r] < base_white - 1.5) or (band_gy_s[r] > gy_thr_u)
-            if cond:
-                if r - 1 >= up_limit and (
-                    band_val_s[r - 1] < base_white - 1.2 or band_gy_s[r - 1] > gy_thr_u * 0.8
-                ):
-                    top = r
-                    break
-            r -= 1
-
-        if top is None:
-            top = max(0, content_y1 - int(H * 0.045))
-        if top > content_y1 - 2:
-            top = max(0, content_y1 - int(H * 0.035))
-
-        # 底部：从 content_y2 向下找到第一条水平阴影线
-        bottom = None
-        r = min(H - 1, content_y2 + 1)
-        down_limit = min(H - 1, content_y2 + int(H * 0.20))
-        gy_region_d = band_gy_s[content_y2:down_limit + 1]
-        gy_thr_d = max(1.2, float(np.percentile(gy_region_d, 75))) if gy_region_d.size > 0 else 1.2
-
-        while r < down_limit:
-            cond = (band_val_s[r] < base_white - 1.5) or (band_gy_s[r] > gy_thr_d)
-            if cond:
-                if r + 1 < down_limit and (
-                    band_val_s[r + 1] < base_white - 1.2 or band_gy_s[r + 1] > gy_thr_d * 0.8
-                ):
-                    bottom = r + 1
-                    break
-            r += 1
-
-        if bottom is None:
-            bottom = min(H, content_y2 + int(H * 0.045))
-        if bottom < content_y2 + 2:
-            bottom = min(H, content_y2 + int(H * 0.035))
-
-        # 左右内缩约 0.5% 宽，去掉阴影外沿灰边；上下内缩 3px
-        inset_x = max(5, int(W * 0.005))
-        x1 = max(0, fx1 + inset_x)
-        x2 = min(W, fx2 - inset_x)
-        y1 = max(0, top + 3)
-        y2 = min(H, bottom - 3)
-
-        if x2 - x1 < W * 0.25:
-            x1, x2 = fx1, fx2
-        if y2 - y1 < H * 0.20:
-            y1, y2 = max(0, top), min(H, bottom)
+        x1 = max(0, min(W - 2, x1))
+        x2 = max(x1 + 2, min(W, x2))
+        y1 = max(0, min(H - 2, y1))
+        y2 = max(y1 + 2, min(H, y2))
 
         w = max(1, min(W - x1, x2 - x1))
         h = max(1, min(H - y1, y2 - y1))
@@ -836,7 +745,6 @@ class ScreenshotExtractorApp:
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
-        # 从左右中段边距采样背景
         ly1 = int(proc_h * 0.25)
         ly2 = int(proc_h * 0.75)
         if ly2 <= ly1:
