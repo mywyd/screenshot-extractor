@@ -605,19 +605,19 @@ class ScreenshotExtractorApp:
         bx1, by1 = int(bx), int(by)
         bx2, by2 = int(bx + bw), int(by + bh)
 
-        # 顶部找黑色导管用深色；左右/底部用彩色或深色，排除灰色文字
+        # 顶部找黑色导管用深色；左右用彩色或深色
         dark_pix = (val < 185.0)
         content_pix = (sat > 18.0) | (val < 165.0)
 
-        # 向上找黑色导管顶端
-        top_p = by1
-        gap = 0
-        max_up = max(0, by1 - int(proc_h * 0.22))
         scan_x1 = max(0, bx1 + int(bw * 0.05))
         scan_x2 = min(proc_w, bx2 - int(bw * 0.05))
         if scan_x2 <= scan_x1:
             scan_x1, scan_x2 = bx1, bx2
 
+        # 向上找黑色导管顶端
+        top_p = by1
+        gap = 0
+        max_up = max(0, by1 - int(proc_h * 0.22))
         for r in range(by1 - 1, max_up - 1, -1):
             if dark_pix[r, scan_x1:scan_x2].mean() > 0.0015:
                 top_p = r
@@ -627,17 +627,26 @@ class ScreenshotExtractorApp:
                 if gap >= 4:
                     break
 
-        # 向下找肺/机器底部
+        # 向下找肺/机器底部：只认强彩色或深色，排除底部淡灰文章文字
         bottom_p = by2
         gap = 0
         max_down = min(proc_h - 1, by2 + int(proc_h * 0.18))
+        strong_bottom_pix = (sat > 18.0) | (val < 125.0)
+
+        sb_x1 = max(0, bx1)
+        sb_x2 = min(proc_w, bx2)
+        if sb_x2 <= sb_x1:
+            sb_x1, sb_x2 = scan_x1, scan_x2
+
         for r in range(by2 + 1, max_down + 1):
-            if content_pix[r, scan_x1:scan_x2].mean() > 0.002:
+            row_sb = strong_bottom_pix[r, sb_x1:sb_x2].mean()
+            row_white = pure_white[r, sb_x1:sb_x2].mean()
+            if row_sb > 0.0035:
                 bottom_p = r + 1
                 gap = 0
             else:
                 gap += 1
-                if gap >= 4:
+                if gap >= 3 or (row_white > 0.88 and gap >= 1):
                     break
 
         # 左右找浅绿标签
@@ -670,9 +679,10 @@ class ScreenshotExtractorApp:
                 if gap >= 5:
                     break
 
-        # 只加最多 1.5% 的严格纯白边距，碰到阴影/灰底/文字即停
+        # 严格纯白边距：左右上最多 1.5%，下最多 1.2%，碰到阴影/灰字立即停
         pad_x_max = int(proc_w * 0.015)
-        pad_y_max = int(proc_h * 0.015)
+        pad_y_max_top = int(proc_h * 0.015)
+        pad_y_max_bottom = int(proc_h * 0.012)
         pure_white_strict = (val >= 244.0) & (sat <= 10.0)
 
         add_l = 0
@@ -681,6 +691,7 @@ class ScreenshotExtractorApp:
                 add_l += 1
             else:
                 break
+
         add_r = 0
         for c in range(right_p, min(proc_w, right_p + pad_x_max)):
             if pure_white_strict[v1:v2, c].mean() > 0.90:
@@ -689,14 +700,15 @@ class ScreenshotExtractorApp:
                 break
 
         add_t = 0
-        for r in range(top_p - 1, max(-1, top_p - 1 - pad_y_max), -1):
+        for r in range(top_p - 1, max(-1, top_p - 1 - pad_y_max_top), -1):
             if r >= 0 and pure_white_strict[r, scan_x1:scan_x2].mean() > 0.90:
                 add_t += 1
             else:
                 break
+
         add_b = 0
-        for r in range(bottom_p, min(proc_h, bottom_p + pad_y_max)):
-            if pure_white_strict[r, scan_x1:scan_x2].mean() > 0.90:
+        for r in range(bottom_p, min(proc_h, bottom_p + pad_y_max_bottom)):
+            if pure_white_strict[r, sb_x1:sb_x2].mean() > 0.92:
                 add_b += 1
             else:
                 break
