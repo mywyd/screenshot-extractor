@@ -560,7 +560,7 @@ class ScreenshotExtractorApp:
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
-        # 从左右中段边距采样背景，避开顶部标题栏和四角按钮
+        # 从左右中段边距采样背景
         ly1 = int(proc_h * 0.25)
         ly2 = int(proc_h * 0.75)
         if ly2 <= ly1:
@@ -576,20 +576,20 @@ class ScreenshotExtractorApp:
         mask_blue = float(mask_bgr[0] - mask_bgr[2])
 
         # =========================================================
-        # 新版 PC 微信纯白/浅白图片查看器：几何投影方案
+        # 新版 PC 微信纯白/浅白图片查看器
         # =========================================================
-        if mask_val > 220.0 and mask_sat < 28.0:
+        if mask_val > 218.0 and mask_sat < 28.0:
             small_f = small.astype(np.float32)
             diff_bg = np.abs(small_f - mask_bgr[None, None, :]).mean(axis=2)
 
-            # 纯白画布/极浅灰投影
-            is_bg_pix = (
-                ((diff_bg < 12.0) & (sat < 14.0) & (grad < 10.0)) |
-                ((val >= 240.0) & (sat <= 8.0) & (grad <= 8.0))
+            # 白/浅灰 UI 画布、浅色卡片、工具栏背景
+            is_canvas_pix = (
+                ((val >= 225.0) & (sat <= 16.0) & (grad <= 14.0)) |
+                ((diff_bg < 18.0) & (sat <= 16.0) & (grad <= 14.0))
             )
-            fg = ~is_bg_pix
+            fg_photo = (~is_canvas_pix).astype(np.float32)
 
-            # 判断是否是纯白底黑字文档
+            # 判断白底黑字文档
             cy1 = int(proc_h * 0.22)
             cy2 = int(proc_h * 0.78)
             cx1 = int(proc_w * 0.20)
@@ -600,13 +600,13 @@ class ScreenshotExtractorApp:
                 cx1, cx2 = 0, proc_w
 
             center_color = float((sat[cy1:cy2, cx1:cx2] > 25.0).mean())
-            center_bg = float(is_bg_pix[cy1:cy2, cx1:cx2].mean())
+            center_canvas = float(is_canvas_pix[cy1:cy2, cx1:cx2].mean())
             center_dark = float((val[cy1:cy2, cx1:cx2] < 170.0).mean())
-            is_true_doc = (center_color < 0.02) and (center_bg > 0.55) and (center_dark < 0.10)
+            is_true_doc = (center_color < 0.025) and (center_canvas > 0.55) and (center_dark < 0.12)
 
             if is_true_doc:
                 k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-                text_u8 = cv2.morphologyEx(fg.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_open)
+                text_u8 = cv2.morphologyEx(fg_photo.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_open)
                 idxs_y = np.where(text_u8.sum(axis=1) > 255 * 2)[0]
                 idxs_x = np.where(text_u8.sum(axis=0) > 255 * 2)[0]
                 if len(idxs_y) > 0 and len(idxs_x) > 0:
@@ -620,14 +620,12 @@ class ScreenshotExtractorApp:
                     x_left_p, x_right_p = int(proc_w * 0.08), int(proc_w * 0.92)
                     y_top_p, y_bottom_p = cy1, cy2
             else:
-                fg_f = fg.astype(np.float32)
-
-                # 1. 画面中段找主图完整左右跨度
+                # 1. 中段高度带定位主图左右跨度（保持上一版有效逻辑）
                 my1 = int(proc_h * 0.34)
                 my2 = int(proc_h * 0.66)
                 if my2 <= my1:
                     my1, my2 = int(proc_h * 0.25), int(proc_h * 0.75)
-                col_fg = fg_f[my1:my2, :].mean(axis=0)
+                col_fg = fg_photo[my1:my2, :].mean(axis=0)
                 col_s = np.convolve(col_fg, np.ones(5, dtype=np.float32) / 5.0, mode="same")
 
                 col_mask = col_s > 0.28
@@ -665,7 +663,7 @@ class ScreenshotExtractorApp:
 
                 span_w = max(1, x_right_p - x_left_p)
 
-                # 2. 利用主图左右外侧条带区分主图与上下淡预览、文字
+                # 2. 从照片中心向上/向下扫描，严格区分主照片行与上下淡预览/文字/灰底
                 s1 = x_left_p + int(span_w * 0.03)
                 s2 = x_left_p + int(span_w * 0.10)
                 s3 = x_right_p - int(span_w * 0.10)
@@ -680,43 +678,65 @@ class ScreenshotExtractorApp:
                 if in_x2 <= in_x1:
                     in_x1, in_x2 = x_left_p, x_right_p
 
-                left_fg = fg_f[:, s1:s2].mean(axis=1)
-                right_fg = fg_f[:, s3:s4].mean(axis=1)
-                side_fg = (left_fg + right_fg) * 0.5
+                left_photo = fg_photo[:, s1:s2].mean(axis=1)
+                right_photo = fg_photo[:, s3:s4].mean(axis=1)
+                side_photo = (left_photo + right_photo) * 0.5
 
-                core_fg = fg_f[:, in_x1:in_x2].mean(axis=1)
-                core_sat = (sat[:, in_x1:in_x2] > 20.0).mean(axis=1)
-                core_dark = (val[:, in_x1:in_x2] < 175.0).mean(axis=1)
-                core_grad = (grad[:, in_x1:in_x2] > 14.0).mean(axis=1)
-                core_photo = np.maximum.reduce([core_sat, core_dark, core_grad])
-
-                is_main_row = (side_fg > 0.22) & (core_fg > 0.35) & (core_photo > 0.10)
-
-                y_top_p, y_bottom_p = cls.longest_true_run(
-                    is_main_row, bridge_gap=3, anchor=proc_h // 2
+                core_photo = fg_photo[:, in_x1:in_x2].mean(axis=1)
+                core_color_dark = (
+                    ((sat[:, in_x1:in_x2] > 22.0) |
+                     (val[:, in_x1:in_x2] < 140.0)).mean(axis=1)
                 )
 
-                # 若中段锚点法失败，回退用 side_fg 单独兜底
+                is_main_row = (
+                    (core_photo > 0.40) &
+                    (side_photo > 0.22) &
+                    ((core_color_dark > 0.08) | (core_photo > 0.55))
+                )
+
+                # 从画面中心向上扫描，连续 2 行不是主照片即停
+                cym = proc_h // 2
+                y_top_p = 0
+                false_run = 0
+                started = False
+                for idx in range(cym, -1, -1):
+                    if is_main_row[idx]:
+                        started = True
+                        false_run = 0
+                        y_top_p = idx
+                    else:
+                        if started:
+                            false_run += 1
+                            if false_run >= 2:
+                                y_top_p = idx + false_run
+                                break
+                        else:
+                            y_top_p = idx
+
+                # 从画面中心向下扫描，连续 2 行不是主照片即停（绝不跨过白间隙带入文字/工具栏）
+                y_bottom_p = proc_h
+                false_run = 0
+                started = False
+                for idx in range(cym, proc_h):
+                    if is_main_row[idx]:
+                        started = True
+                        false_run = 0
+                        y_bottom_p = idx + 1
+                    else:
+                        if started:
+                            false_run += 1
+                            if false_run >= 2:
+                                y_bottom_p = idx - (false_run - 1)
+                                break
+                        else:
+                            y_bottom_p = idx + 1
+
                 if y_bottom_p - y_top_p < proc_h * 0.25:
-                    is_main_row = (side_fg > 0.18) & (core_fg > 0.30)
+                    # 兜底：只用核心前景高占比
+                    is_main_row = (core_photo > 0.52) & (side_photo > 0.15)
                     y_top_p, y_bottom_p = cls.longest_true_run(
-                        is_main_row, bridge_gap=3, anchor=proc_h // 2
+                        is_main_row, bridge_gap=1, anchor=cym
                     )
-
-                # 圆角导致顶部/底部 1~3 行 side_fg 略低时，向中心方向温和扩展
-                while y_top_p > 0:
-                    yy = y_top_p - 1
-                    if side_fg[yy] > 0.10 and core_fg[yy] > 0.40:
-                        y_top_p = yy
-                    else:
-                        break
-
-                while y_bottom_p < proc_h:
-                    yy = y_bottom_p
-                    if side_fg[yy] > 0.10 and core_fg[yy] > 0.40:
-                        y_bottom_p = yy + 1
-                    else:
-                        break
 
             # 映射回原图
             x1 = int(round(x_left_p / scale))
@@ -776,7 +796,7 @@ class ScreenshotExtractorApp:
                     peak_y2 = sy1 + int(np.argmax(prof))
                     y2 = max(y1 + 2, peak_y2 - 1)
 
-            # 只内缩 2~3px 去掉投影/圆角抗锯齿，保留最大矩形区域
+            # 内缩 2~3px 去掉投影/圆角抗锯齿
             inset_x = max(2, int(W * 0.0015))
             inset_y = max(2, int(H * 0.0015))
             x1 = min(max(0, x1 + inset_x), W - 2)
