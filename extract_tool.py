@@ -561,14 +561,14 @@ class ScreenshotExtractorApp:
         if white_frac < 0.26:
             return None
 
-        # 主插画核心
-        strong = (sat > 28.0) | (val < 155.0)
+        # 核心轮廓排除底部灰色文字：只认彩色或较深像素
+        strong = (sat > 22.0) | (val < 120.0)
         strong_u8 = strong.astype(np.uint8) * 255
 
         k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
         s_open = cv2.morphologyEx(strong_u8, cv2.MORPH_OPEN, k_open)
 
-        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
         s_close = cv2.morphologyEx(s_open, cv2.MORPH_CLOSE, k_close)
 
         contours, _ = cv2.findContours(s_close, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -589,7 +589,7 @@ class ScreenshotExtractorApp:
             center_dist = abs(cx - 0.5) + abs(cy - 0.5)
 
             sub_sat = sat[by:by + bh, bx:bx + bw]
-            color_ratio = float((sub_sat > 25.0).mean())
+            color_ratio = float((sub_sat > 20.0).mean())
             if color_ratio < 0.03:
                 continue
 
@@ -605,16 +605,15 @@ class ScreenshotExtractorApp:
         bx1, by1 = int(bx), int(by)
         bx2, by2 = int(bx + bw), int(by + bh)
 
-        # 顶部找黑色导管用深色；左右用彩色或深色
-        dark_pix = (val < 185.0)
-        content_pix = (sat > 18.0) | (val < 165.0)
+        # 顶部找黑色导管：只认深色
+        dark_pix = (val < 160.0)
+        content_pix = (sat > 15.0) | (val < 165.0)
 
         scan_x1 = max(0, bx1 + int(bw * 0.05))
         scan_x2 = min(proc_w, bx2 - int(bw * 0.05))
         if scan_x2 <= scan_x1:
             scan_x1, scan_x2 = bx1, bx2
 
-        # 向上找黑色导管顶端
         top_p = by1
         gap = 0
         max_up = max(0, by1 - int(proc_h * 0.22))
@@ -627,11 +626,11 @@ class ScreenshotExtractorApp:
                 if gap >= 4:
                     break
 
-        # 向下找肺/机器底部：只认强彩色或深色，排除底部淡灰文章文字
+        # 底部找机器/肺底：只认彩色或深色，明确排除中性灰文字
         bottom_p = by2
         gap = 0
-        max_down = min(proc_h - 1, by2 + int(proc_h * 0.18))
-        strong_bottom_pix = (sat > 18.0) | (val < 125.0)
+        max_down = min(proc_h - 1, by2 + int(proc_h * 0.16))
+        strong_bottom_pix = (sat > 15.0) | (val < 115.0)
 
         sb_x1 = max(0, bx1)
         sb_x2 = min(proc_w, bx2)
@@ -641,12 +640,14 @@ class ScreenshotExtractorApp:
         for r in range(by2 + 1, max_down + 1):
             row_sb = strong_bottom_pix[r, sb_x1:sb_x2].mean()
             row_white = pure_white[r, sb_x1:sb_x2].mean()
-            if row_sb > 0.0035:
+            if row_white > 0.85:
+                break
+            if row_sb > 0.003:
                 bottom_p = r + 1
                 gap = 0
             else:
                 gap += 1
-                if gap >= 3 or (row_white > 0.88 and gap >= 1):
+                if gap >= 3:
                     break
 
         # 左右找浅绿标签
@@ -679,36 +680,36 @@ class ScreenshotExtractorApp:
                 if gap >= 5:
                     break
 
-        # 严格纯白边距：左右上最多 1.5%，下最多 1.2%，碰到阴影/灰字立即停
+        # 纯白边距最多补：左右上 1.5%，下最多 1.0%，不碰文字
         pad_x_max = int(proc_w * 0.015)
         pad_y_max_top = int(proc_h * 0.015)
-        pad_y_max_bottom = int(proc_h * 0.012)
+        pad_y_max_bottom = int(proc_h * 0.010)
         pure_white_strict = (val >= 244.0) & (sat <= 10.0)
 
         add_l = 0
         for c in range(left_p - 1, max(-1, left_p - 1 - pad_x_max), -1):
-            if c >= 0 and pure_white_strict[v1:v2, c].mean() > 0.90:
+            if c >= 0 and pure_white_strict[v1:v2, c].mean() > 0.92:
                 add_l += 1
             else:
                 break
 
         add_r = 0
         for c in range(right_p, min(proc_w, right_p + pad_x_max)):
-            if pure_white_strict[v1:v2, c].mean() > 0.90:
+            if pure_white_strict[v1:v2, c].mean() > 0.92:
                 add_r += 1
             else:
                 break
 
         add_t = 0
         for r in range(top_p - 1, max(-1, top_p - 1 - pad_y_max_top), -1):
-            if r >= 0 and pure_white_strict[r, scan_x1:scan_x2].mean() > 0.90:
+            if r >= 0 and pure_white_strict[r, scan_x1:scan_x2].mean() > 0.92:
                 add_t += 1
             else:
                 break
 
         add_b = 0
         for r in range(bottom_p, min(proc_h, bottom_p + pad_y_max_bottom)):
-            if pure_white_strict[r, sb_x1:sb_x2].mean() > 0.92:
+            if pure_white_strict[r, sb_x1:sb_x2].mean() > 0.95:
                 add_b += 1
             else:
                 break
