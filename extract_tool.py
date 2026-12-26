@@ -501,6 +501,37 @@ class ScreenshotExtractorApp:
         data = np.fromfile(path, dtype=np.uint8)
         return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
+    @staticmethod
+    def longest_true_run(arr, bridge_gap=2):
+        n = len(arr)
+        if n == 0:
+            return 0, 0
+        bridged = arr.copy()
+        i = 0
+        while i < n:
+            if not bridged[i]:
+                s = i
+                while i < n and not bridged[i]:
+                    i += 1
+                if s > 0 and i < n and (i - s) <= bridge_gap:
+                    bridged[s:i] = True
+            else:
+                i += 1
+
+        best_s, best_e, best_len = 0, 0, 0
+        i = 0
+        while i < n:
+            if bridged[i]:
+                s = i
+                while i < n and bridged[i]:
+                    i += 1
+                if i - s > best_len:
+                    best_len = i - s
+                    best_s, best_e = s, i
+            else:
+                i += 1
+        return best_s, best_e
+
     @classmethod
     def extract_main_embedded(cls, img):
         H, W = img.shape[:2]
@@ -522,33 +553,35 @@ class ScreenshotExtractorApp:
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
-        # 四角采样外侧背景颜色，避免窄白边导致采到照片内部
-        cs = max(4, int(min(proc_w, proc_h) * 0.025))
-        corner_pixels = np.concatenate([
-            small[:cs, :cs].reshape(-1, 3),
-            small[:cs, -cs:].reshape(-1, 3),
-            small[-cs:, :cs].reshape(-1, 3),
-            small[-cs:, -cs:].reshape(-1, 3),
+        # 从左右中段边距采样画布背景，避开窗口顶部标题栏和四角按钮
+        ly1 = int(proc_h * 0.28)
+        ly2 = int(proc_h * 0.72)
+        if ly2 <= ly1:
+            ly1, ly2 = int(proc_h * 0.10), int(proc_h * 0.90)
+        sw = max(4, int(proc_w * 0.015))
+        margin_pixels = np.concatenate([
+            small[ly1:ly2, :sw].reshape(-1, 3),
+            small[ly1:ly2, -sw:].reshape(-1, 3),
         ], axis=0).astype(np.float32)
-        # 取较亮的一部分估计白色/浅色画布
-        lum = corner_pixels.mean(axis=1)
-        bright_pixels = corner_pixels[lum >= np.percentile(lum, 50)]
-        if len(bright_pixels) > 0:
-            mask_bgr = np.median(bright_pixels, axis=0).astype(np.float32)
-        else:
-            mask_bgr = np.array([248.0, 248.0, 248.0], dtype=np.float32)
-
+        mask_bgr = np.median(margin_pixels, axis=0).astype(np.float32)
         mask_val = float(mask_bgr.mean())
         mask_sat = float(cv2.cvtColor(np.uint8([[mask_bgr]]), cv2.COLOR_BGR2HSV)[0, 0, 1])
+        mask_blue = float(mask_bgr[0] - mask_bgr[2])
 
         # =========================================================
         # 新版 PC 微信纯白/浅白图片查看器
         # =========================================================
-        if mask_val > 232.0 and mask_sat < 30.0:
+        if mask_val > 218.0 and mask_sat < 26.0:
             small_f = small.astype(np.float32)
             diff = np.abs(small_f - mask_bgr[None, None, :]).mean(axis=2)
+            blue_shift = (small_f[:, :, 0] - small_f[:, :, 2]) - mask_blue
 
-            # 先判断白底文档
+            # 画布/浅投影像素
+            is_canvas = (
+                (diff < 14.0) & (sat < 18.0) & (grad < 12.0) & (np.abs(blue_shift) < 6.0)
+            )
+
+            # 判断是否白底黑字文档
             cy1 = int(proc_h * 0.22)
             cy2 = int(proc_h * 0.78)
             cx1 = int(proc_w * 0.20)
@@ -558,15 +591,14 @@ class ScreenshotExtractorApp:
             if cx2 <= cx1:
                 cx1, cx2 = 0, proc_w
 
-            center_color = float((sat[cy1:cy2, cx1:cx2] > 28.0).mean())
-            center_canvas = float(((diff[cy1:cy2, cx1:cx2] < 15.0) & (sat[cy1:cy2, cx1:cx2] < 18.0)).mean())
-            is_true_doc = (center_color < 0.03) and (center_canvas > 0.55)
+            center_color = float((sat[cy1:cy2, cx1:cx2] > 26.0).mean())
+            center_canvas = float(is_canvas[cy1:cy2, cx1:cx2].mean())
+            is_true_doc = (center_color < 0.025) and (center_canvas > 0.52)
 
             if is_true_doc:
-                text_mask = (val < 180.0) | (sat > 25.0) | (grad > 18.0)
-                # 去掉极小噪点
-                k_t = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-                text_u8 = cv2.morphologyEx(text_mask.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_t)
+                non_canvas = (~is_canvas).astype(np.uint8)
+                k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+                text_u8 = cv2.morphologyEx(non_canvas * 255, cv2.MORPH_OPEN, k_open)
                 idxs_y = np.where(text_u8.sum(axis=1) > 255 * 2)[0]
                 idxs_x = np.where(text_u8.sum(axis=0) > 255 * 2)[0]
                 if len(idxs_y) > 0 and len(idxs_x) > 0:
@@ -580,122 +612,53 @@ class ScreenshotExtractorApp:
                     x_left_p, x_right_p = int(proc_w * 0.08), int(proc_w * 0.92)
                     y_top_p, y_bottom_p = cy1, cy2
             else:
-                # 照片模式：先找最大连通块定位主图
-                core = (diff > 16.0) | (sat > 18.0) | (val < 155.0) | (grad > 14.0)
-                core_u8 = core.astype(np.uint8) * 255
+                non_canvas_f = (~is_canvas).astype(np.float32)
 
-                # 开运算去掉底部细文字和淡预览杂线
-                k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
-                core_clean = cv2.morphologyEx(core_u8, cv2.MORPH_OPEN, k_open)
+                # 1. 中段高度带定位主照片左右完整跨度
+                my1 = int(proc_h * 0.34)
+                my2 = int(proc_h * 0.66)
+                if my2 <= my1:
+                    my1, my2 = int(proc_h * 0.25), int(proc_h * 0.75)
+                col_content = non_canvas_f[my1:my2, :].mean(axis=0)
+                col_s = np.convolve(col_content, np.ones(5, dtype=np.float32) / 5.0, mode="same")
 
-                # 闭运算填平照片内部白墙/床单孔洞
-                k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (27, 27))
-                core_closed = cv2.morphologyEx(core_clean, cv2.MORPH_CLOSE, k_close, iterations=2)
+                col_mask = col_s > 0.28
+                x_left_p, x_right_p = cls.longest_true_run(col_mask, bridge_gap=3)
 
-                contours, _ = cv2.findContours(core_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                best_box = None
-                best_score = -1.0
-                total_area = float(proc_w * proc_h)
+                if x_right_p - x_left_p < proc_w * 0.35:
+                    # 回退：按强竖直梯度找左右边界
+                    col_gx = gx[my1:my2, :].mean(axis=0)
+                    col_gx_s = np.convolve(col_gx, np.ones(5, dtype=np.float32) / 5.0, mode="same")
+                    left_min = max(2, int(proc_w * 0.015))
+                    left_max = max(left_min + 1, int(proc_w * 0.25))
+                    right_min = min(proc_w - 3, int(proc_w * 0.75))
+                    right_max = min(proc_w - 2, int(proc_w * 0.985))
+                    x_left_p = left_min + int(np.argmax(col_gx_s[left_min:left_max])) if left_max > left_min else int(proc_w * 0.05)
+                    x_right_p = right_min + int(np.argmax(col_gx_s[right_min:right_max])) if right_max > right_min else int(proc_w * 0.95)
 
-                for cnt in contours:
-                    bx, by, bw, bh = cv2.boundingRect(cnt)
-                    area = bw * bh
-                    area_ratio = area / total_area
-                    if area_ratio < 0.15:
-                        continue
-                    cx = bx + bw / 2.0
-                    cy = by + bh / 2.0
-                    center_dist = abs(cx / proc_w - 0.5) + abs(cy / proc_h - 0.5)
-                    rect_fill = cv2.contourArea(cnt) / float(max(area, 1))
-                    score = area_ratio * 2.0 + rect_fill * 0.5 - center_dist * 0.6
-                    if score > best_score:
-                        best_score = score
-                        best_box = (bx, by, bw, bh)
+                x_left_p = max(0, min(proc_w - 1, int(x_left_p)))
+                x_right_p = max(x_left_p + 2, min(proc_w, int(x_right_p)))
+                span_w = max(1, x_right_p - x_left_p)
 
-                if best_box is None:
-                    bx, by, bw, bh = (
-                        int(proc_w * 0.05),
-                        int(proc_h * 0.08),
-                        int(proc_w * 0.90),
-                        int(proc_h * 0.84),
-                    )
-                else:
-                    bx, by, bw, bh = best_box
+                # 2. 利用“主图左右边缘处是否变回白画布”区分主图与上下淡预览/文字
+                ew = max(6, int(span_w * 0.09))
+                le_canvas = is_canvas[:, x_left_p:x_left_p + ew].mean(axis=1)
+                re_canvas = is_canvas[:, x_right_p - ew:x_right_p].mean(axis=1)
+                edge_canvas = (le_canvas + re_canvas) * 0.5
 
-                # 画布/投影像素定义
-                canvas_or_shadow = (
-                    ((diff < 16.0) & (sat < 20.0) & (grad < 16.0)) |
-                    ((val > 238.0) & (sat < 15.0) & (grad < 14.0))
-                )
+                in_x1 = x_left_p + int(span_w * 0.12)
+                in_x2 = x_right_p - int(span_w * 0.12)
+                if in_x2 <= in_x1:
+                    in_x1, in_x2 = x_left_p, x_right_p
+                row_content = non_canvas_f[:, in_x1:in_x2].mean(axis=1)
 
-                # 从照片内部向左右扫描，找到真实边界
-                yb1 = max(0, min(proc_h - 1, by + int(bh * 0.20)))
-                yb2 = max(yb1 + 1, min(proc_h, by + int(bh * 0.80)))
-                col_bg = canvas_or_shadow[yb1:yb2, :].mean(axis=0)
+                is_photo_row = (edge_canvas < 0.48) & (row_content > 0.32)
+                y_top_p, y_bottom_p = cls.longest_true_run(is_photo_row, bridge_gap=3)
 
-                cx_anchor = max(0, min(proc_w - 1, bx + bw // 2))
-                left_p = bx
-                run = 0
-                for c in range(cx_anchor, -1, -1):
-                    if col_bg[c] > 0.55:
-                        run += 1
-                        if run >= 2:
-                            left_p = min(proc_w - 1, c + run)
-                            break
-                    else:
-                        run = 0
-                        left_p = c
-
-                right_p = bx + bw - 1
-                run = 0
-                for c in range(cx_anchor, proc_w):
-                    if col_bg[c] > 0.55:
-                        run += 1
-                        if run >= 2:
-                            right_p = max(0, c - run + 1)
-                            break
-                    else:
-                        run = 0
-                        right_p = c
-
-                if right_p - left_p < proc_w * 0.25:
-                    left_p, right_p = bx, bx + bw - 1
-
-                # 从照片内部向上下扫描，遇到白色间隙/文字/淡预览立即停止
-                xb1 = max(0, min(proc_w - 1, left_p + int((right_p - left_p) * 0.12)))
-                xb2 = max(xb1 + 1, min(proc_w, right_p - int((right_p - left_p) * 0.12)))
-                row_bg = canvas_or_shadow[:, xb1:xb2].mean(axis=1)
-
-                cy_anchor = max(0, min(proc_h - 1, by + bh // 2))
-                top_p = by
-                run = 0
-                for r in range(cy_anchor, -1, -1):
-                    if row_bg[r] > 0.55:
-                        run += 1
-                        if run >= 2:
-                            top_p = min(proc_h - 1, r + run)
-                            break
-                    else:
-                        run = 0
-                        top_p = r
-
-                bottom_p = by + bh - 1
-                run = 0
-                for r in range(cy_anchor, proc_h):
-                    if row_bg[r] > 0.55:
-                        run += 1
-                        if run >= 2:
-                            bottom_p = max(0, r - run + 1)
-                            break
-                    else:
-                        run = 0
-                        bottom_p = r
-
-                if bottom_p - top_p < proc_h * 0.25:
-                    top_p, bottom_p = by, by + bh - 1
-
-                x_left_p, x_right_p = left_p, right_p
-                y_top_p, y_bottom_p = top_p, bottom_p
+                if y_bottom_p - y_top_p < proc_h * 0.25:
+                    # 若边缘太浅导致失败，改用纯内容比例回退
+                    is_photo_row = (row_content > 0.55)
+                    y_top_p, y_bottom_p = cls.longest_true_run(is_photo_row, bridge_gap=3)
 
             # 映射回原图
             x1 = int(round(x_left_p / scale))
@@ -708,7 +671,7 @@ class ScreenshotExtractorApp:
             y1 = max(0, min(H - 1, y1))
             y2 = max(y1 + 1, min(H, y2))
 
-            # 全分辨率小范围精修，只保留最大照片区域
+            # 全分辨率直边精修，取圆角矩形最大外切矩形
             full_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
             full_gx = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 1, 0, ksize=3))
             full_gy = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 0, 1, ksize=3))
@@ -718,16 +681,16 @@ class ScreenshotExtractorApp:
             if hy2 <= hy1:
                 hy1, hy2 = y1, y2
 
-            sx1 = max(0, x1 - 4)
-            sx2 = min(W, x1 + 5)
+            sx1 = max(0, x1 - 8)
+            sx2 = min(W, x1 + 9)
             if sx2 > sx1 and hy2 > hy1:
                 prof = full_gx[hy1:hy2, sx1:sx2].mean(axis=0)
                 if prof.max() > 6.0:
                     peak_x1 = sx1 + int(np.argmax(prof))
                     x1 = min(W - 2, peak_x1 + 1)
 
-            sx1 = max(0, x2 - 4)
-            sx2 = min(W, x2 + 5)
+            sx1 = max(0, x2 - 8)
+            sx2 = min(W, x2 + 9)
             if sx2 > sx1 and hy2 > hy1:
                 prof = full_gx[hy1:hy2, sx1:sx2].mean(axis=0)
                 if prof.max() > 6.0:
@@ -739,25 +702,25 @@ class ScreenshotExtractorApp:
             if wx2 <= wx1:
                 wx1, wx2 = x1, x2
 
-            sy1 = max(0, y1 - 4)
-            sy2 = min(H, y1 + 5)
+            sy1 = max(0, y1 - 8)
+            sy2 = min(H, y1 + 9)
             if sy2 > sy1 and wx2 > wx1:
                 prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
                 if prof.max() > 6.0:
                     peak_y1 = sy1 + int(np.argmax(prof))
                     y1 = min(H - 2, peak_y1 + 1)
 
-            sy1 = max(0, y2 - 4)
-            sy2 = min(H, y2 + 5)
+            sy1 = max(0, y2 - 8)
+            sy2 = min(H, y2 + 9)
             if sy2 > sy1 and wx2 > wx1:
                 prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
                 if prof.max() > 6.0:
                     peak_y2 = sy1 + int(np.argmax(prof))
                     y2 = max(y1 + 2, peak_y2 - 1)
 
-            # 仅做极小内缩去掉投影/圆角抗锯齿，尽量保留最大照片区域
-            inset_x = 2
-            inset_y = 2
+            # 只内缩 1~2px 去投影抗锯齿，保留最大矩形区域
+            inset_x = max(1, int(W * 0.0008))
+            inset_y = max(1, int(H * 0.0008))
             x1 = min(max(0, x1 + inset_x), W - 2)
             y1 = min(max(0, y1 + inset_y), H - 2)
             x2 = max(x1 + 2, min(W, x2 - inset_x))
@@ -915,7 +878,7 @@ class ScreenshotExtractorApp:
             row_med = np.median(row_slice, axis=1).astype(np.float32)
 
             dist_per_ch = np.abs(row_med - mask_bgr[None, :]).mean(axis=1)
-            blue_shift = (row_med[:, 0] - row_med[:, 2]) - float(mask_bgr[0] - mask_bgr[2])
+            blue_shift = (row_med[:, 0] - row_med[:, 2]) - mask_blue
 
             row_white_ratio = ((val_roi >= 242) & (sat_roi < 25)).mean(axis=1)
             row_dark_ratio = (val_roi < 115).mean(axis=1)
