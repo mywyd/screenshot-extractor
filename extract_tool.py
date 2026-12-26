@@ -545,7 +545,7 @@ class ScreenshotExtractorApp:
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
-        pure_white = (val >= 246.0) & (sat <= 10.0)
+        pure_white = (val >= 244.0) & (sat <= 12.0)
         cy1, cy2 = int(proc_h * 0.15), int(proc_h * 0.85)
         cx1, cx2 = int(proc_w * 0.12), int(proc_w * 0.88)
         if cy2 <= cy1 or cx2 <= cx1:
@@ -555,13 +555,14 @@ class ScreenshotExtractorApp:
         if white_frac < 0.26:
             return None
 
-        strong = (sat > 12.0) | (val < 190.0)
+        # 保留细黑管：降低阈值 + 3x3 开运算，闭运算加大连接整张插画
+        strong = (sat > 10.0) | (val < 205.0)
         strong_u8 = strong.astype(np.uint8) * 255
 
-        k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+        k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
         s_open = cv2.morphologyEx(strong_u8, cv2.MORPH_OPEN, k_open)
 
-        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))
         s_close = cv2.morphologyEx(s_open, cv2.MORPH_CLOSE, k_close)
 
         contours, _ = cv2.findContours(s_close, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -599,10 +600,9 @@ class ScreenshotExtractorApp:
         if (bx2 - bx1) > proc_w * 0.92 or (by2 - by1) > proc_h * 0.92:
             return None
 
-        # 以卡片内部纯白为自适应参考，避免固定亮度阈值失效
-        ref_white = max(244.0, float(np.percentile(val[by1:by2, bx1:bx2], 95)))
+        # 卡片内部纯白参考值
+        ref_white = max(244.0, float(np.percentile(val[by1:by2, bx1:bx2], 90)))
 
-        # 找左右卡片直边/阴影
         ym1 = by1 + int(bh * 0.20)
         ym2 = by2 - int(bh * 0.20)
         if ym2 <= ym1:
@@ -611,10 +611,10 @@ class ScreenshotExtractorApp:
         max_exp_x = int(proc_w * 0.16)
         col_val = val[ym1:ym2, :].mean(axis=0)
         col_gx = gx[ym1:ym2, :].mean(axis=0)
-        col_white = ((val[ym1:ym2, :] >= ref_white - 3.0) & (sat[ym1:ym2, :] <= 10.0)).mean(axis=0)
+        col_white = ((val[ym1:ym2, :] >= ref_white - 4.0) & (sat[ym1:ym2, :] <= 12.0)).mean(axis=0)
 
         def is_col_edge(c):
-            return (col_val[c] < ref_white - 2.5) or (col_gx[c] > 4.5) or (col_white[c] < 0.70)
+            return (col_val[c] < ref_white - 4.0) or (col_gx[c] > 4.5) or (col_white[c] < 0.68)
 
         left = bx1
         c = max(0, bx1 - 2)
@@ -640,11 +640,11 @@ class ScreenshotExtractorApp:
         right = max(left + 2, min(proc_w - 1, int(right)))
         cw = max(1, right - left)
 
-        # 用卡片左右最外侧 4%~12% 条带找上下直边，避开居中淡预览和下方文章文字
-        s1 = left + max(2, int(cw * 0.04))
-        s2 = left + max(4, int(cw * 0.12))
-        s3 = right - max(4, int(cw * 0.12))
-        s4 = right - max(2, int(cw * 0.04))
+        # 最外侧 3%~10% 条带，尽量避开插画
+        s1 = left + max(2, int(cw * 0.03))
+        s2 = left + max(4, int(cw * 0.10))
+        s3 = right - max(4, int(cw * 0.10))
+        s4 = right - max(2, int(cw * 0.03))
         s2 = min(right, max(s1 + 1, s2))
         s3 = max(left, min(s4 - 1, s3))
         s1 = max(0, min(right - 1, s1))
@@ -652,37 +652,49 @@ class ScreenshotExtractorApp:
 
         side_val = (val[:, s1:s2].mean(axis=1) + val[:, s3:s4].mean(axis=1)) * 0.5
         side_gy = (gy[:, s1:s2].mean(axis=1) + gy[:, s3:s4].mean(axis=1)) * 0.5
-        side_white = (
-            ((val[:, s1:s2] >= ref_white - 3.0) & (sat[:, s1:s2] <= 10.0)).mean(axis=1) +
-            ((val[:, s3:s4] >= ref_white - 3.0) & (sat[:, s3:s4] <= 10.0)).mean(axis=1)
-        ) * 0.5
 
         def is_row_edge(r):
-            return (side_val[r] < ref_white - 2.5) or (side_gy[r] > 4.5) or (side_white[r] < 0.70)
+            return (side_val[r] < ref_white - 6.0) or (side_gy[r] > 5.0)
 
-        max_exp_y = int(proc_h * 0.10)
+        max_exp_y = int(proc_h * 0.15)
 
-        # 向上穿过顶部白边距，碰到卡片顶边/阴影立即停
+        # 向上穿过白色边距，连续 2 行边缘才停，保证包含完整顶部白边与细气管顶
         top = by1
         r = max(0, by1 - 2)
         lim_u = max(0, by1 - max_exp_y)
-        while r > lim_u and not is_row_edge(r):
+        run = 0
+        found_u = False
+        while r > lim_u:
+            if is_row_edge(r):
+                run += 1
+                if run >= 2:
+                    top = min(by1, r + run)
+                    found_u = True
+                    break
+            else:
+                run = 0
             r -= 1
-        if r > lim_u:
-            top = r + 1
-        else:
-            top = max(0, by1 - int(proc_h * 0.03))
+        if not found_u:
+            top = max(0, by1 - int(proc_h * 0.04))
 
-        # 向下穿过底部白边距，碰到卡片底边/阴影立即停，不再向下追文字
+        # 向下穿过底部白边距，连续 2 行卡片底边阴影即停，避免带入文章文字
         bottom = by2
         r = min(proc_h - 1, by2 + 1)
         lim_d = min(proc_h - 1, by2 + max_exp_y)
-        while r < lim_d and not is_row_edge(r):
+        run = 0
+        found_d = False
+        while r < lim_d:
+            if is_row_edge(r):
+                run += 1
+                if run >= 2:
+                    bottom = max(by2, r - run + 1)
+                    found_d = True
+                    break
+            else:
+                run = 0
             r += 1
-        if r < lim_d:
-            bottom = r
-        else:
-            bottom = min(proc_h - 1, by2 + int(proc_h * 0.03))
+        if not found_d:
+            bottom = min(proc_h - 1, by2 + int(proc_h * 0.04))
 
         if right - left < proc_w * 0.30 or bottom - top < proc_h * 0.20:
             return None
@@ -917,7 +929,7 @@ class ScreenshotExtractorApp:
             full_gy = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 0, 1, ksize=3))
 
             if card_detected:
-                # 卡片模式：左右小幅精修，上下用两侧带梯度精修
+                # 左右小幅精修
                 hy1 = max(0, y1 + int((y2 - y1) * 0.15))
                 hy2 = min(H, y2 - int((y2 - y1) * 0.15))
                 if hy2 <= hy1:
@@ -939,32 +951,35 @@ class ScreenshotExtractorApp:
                         peak_x2 = sx1 + int(np.argmax(prof))
                         x2 = max(x1 + 2, peak_x2 - 1)
 
+                # 上下只用最外侧条带，窗口收窄，避免被内部显示器/气管吸走
                 cw_full = max(1, x2 - x1)
-                lx1 = x1 + max(2, int(cw_full * 0.04))
-                lx2 = x1 + max(4, int(cw_full * 0.12))
-                rx1 = x2 - max(4, int(cw_full * 0.12))
-                rx2 = x2 - max(2, int(cw_full * 0.04))
+                lx1 = x1 + max(2, int(cw_full * 0.03))
+                lx2 = x1 + max(4, int(cw_full * 0.09))
+                rx1 = x2 - max(4, int(cw_full * 0.09))
+                rx2 = x2 - max(2, int(cw_full * 0.03))
                 lx2 = min(x2, max(lx1 + 1, lx2))
                 rx1 = max(x1, min(rx2 - 1, rx1))
 
                 if lx2 > lx1 and rx2 > rx1:
                     prof_v = (full_gy[:, lx1:lx2].mean(axis=1) + full_gy[:, rx1:rx2].mean(axis=1)) * 0.5
 
-                    sy1 = max(0, y1 - 6)
-                    sy2 = min(H, y1 + 7)
+                    sy1 = max(0, y1 - 3)
+                    sy2 = min(H, y1 + 4)
                     if sy2 > sy1:
                         p = prof_v[sy1:sy2]
                         if p.max() > 4.5:
                             peak_y1 = sy1 + int(np.argmax(p))
-                            y1 = min(H - 2, peak_y1 + 1)
+                            y1 = min(y1 + 2, peak_y1 + 1)
+                            y1 = max(0, min(H - 2, y1))
 
-                    sy1 = max(0, y2 - 7)
-                    sy2 = min(H, y2 + 6)
+                    sy1 = max(0, y2 - 4)
+                    sy2 = min(H, y2 + 4)
                     if sy2 > sy1:
                         p = prof_v[sy1:sy2]
                         if p.max() > 4.5:
                             peak_y2 = sy1 + int(np.argmax(p))
-                            y2 = max(y1 + 2, peak_y2 - 1)
+                            y2 = max(y2 - 2, peak_y2 - 1)
+                            y2 = max(y1 + 2, min(H, y2))
             else:
                 hy1 = max(0, y1 + int((y2 - y1) * 0.15))
                 hy2 = min(H, y2 - int((y2 - y1) * 0.15))
