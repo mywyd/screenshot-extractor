@@ -663,7 +663,7 @@ class ScreenshotExtractorApp:
 
                 span_w = max(1, x_right_p - x_left_p)
 
-                # 2. 上下边界：用主图左右侧条带是否为“中性浅色 UI”来判定
+                # 2. 上下边界：忽略文字细笔画梯度，直接按浅色中性背景占比 + 彩色/深暗部占比判定
                 s1 = x_left_p + int(span_w * 0.03)
                 s2 = max(s1 + 2, x_left_p + int(span_w * 0.11))
                 s3 = min(x_right_p - 2, x_right_p - int(span_w * 0.11))
@@ -676,38 +676,48 @@ class ScreenshotExtractorApp:
                 if in_x2 <= in_x1:
                     in_x1, in_x2 = x_left_p, x_right_p
 
-                # 中性浅色 UI 像素：低饱和、较亮、RGB 接近中性、低梯度（白画布/浅灰蒙层/工具栏底）
-                neutral_light = (
-                    (sat <= 16.0) &
-                    (val >= 170.0) &
-                    (np.abs(B - R) <= 8.0) &
-                    (grad <= 16.0)
+                # 中性浅色像素（不含梯度限制），能覆盖白画布、浅灰蒙层、灰底文字行的背景
+                ui_light_pix = (
+                    (sat <= 20.0) &
+                    (val >= 180.0) &
+                    (np.abs(B - R) <= 10.0)
                 )
 
-                left_neutral = neutral_light[:, s1:s2].mean(axis=1)
-                right_neutral = neutral_light[:, s3:s4].mean(axis=1)
-                side_neutral = (left_neutral + right_neutral) * 0.5
+                left_light = ui_light_pix[:, s1:s2].mean(axis=1)
+                right_light = ui_light_pix[:, s3:s4].mean(axis=1)
+                side_light = (left_light + right_light) * 0.5
 
-                core_neutral = neutral_light[:, in_x1:in_x2].mean(axis=1)
-                core_color = (sat[:, in_x1:in_x2] > 25.0).mean(axis=1)
-                core_dark = (val[:, in_x1:in_x2] < 135.0).mean(axis=1)
+                core_light = ui_light_pix[:, in_x1:in_x2].mean(axis=1)
+                core_color = (sat[:, in_x1:in_x2] > 28.0).mean(axis=1)
+                core_deep_dark = (val[:, in_x1:in_x2] < 95.0).mean(axis=1)
 
-                # UI/文字/淡预览行：
-                # - 左右侧条带几乎全为中性白/灰（预览更窄、文字区域左右空白/灰卡片）
-                # - 或内部也几乎全为中性白灰且只有稀疏文字，无彩色/大片暗部
+                # UI/文字/淡预览行：浅色中性背景多、几乎没有彩色和深暗部
                 is_ui_row = (
-                    (side_neutral > 0.62) |
-                    ((core_neutral > 0.68) & (core_color < 0.05) & (core_dark < 0.06))
+                    (
+                        (core_light > 0.50) &
+                        (side_light > 0.42) &
+                        (core_color < 0.08) &
+                        (core_deep_dark < 0.06)
+                    ) |
+                    (
+                        (side_light > 0.62) &
+                        (core_color < 0.08) &
+                        (core_deep_dark < 0.06)
+                    ) |
+                    (
+                        (core_light > 0.72) &
+                        (core_color < 0.04) &
+                        (core_deep_dark < 0.04)
+                    )
                 )
-                is_photo_row = ~is_ui_row
 
-                # 选照片内部锚点，避免中心恰好落在浅色物体上
+                # 锚点选在画面中段最像照片的行
                 ay1 = int(proc_h * 0.30)
                 ay2 = int(proc_h * 0.70)
                 if ay2 <= ay1:
                     ay1, ay2 = 0, proc_h
-                score_photo = (1.0 - side_neutral) + (1.0 - core_neutral)
-                anchor = ay1 + int(np.argmax(score_photo[ay1:ay2]))
+                photo_score = core_color + core_deep_dark + (1.0 - core_light)
+                anchor = ay1 + int(np.argmax(photo_score[ay1:ay2]))
 
                 need = 2
 
@@ -741,11 +751,19 @@ class ScreenshotExtractorApp:
                 if not found_down:
                     y_bottom_p = proc_h
 
-                # 修剪边缘 1~2 行残影
+                # 底部兜底：从找到的底边继续向下修剪残余浅色文字/灰底行
+                while y_bottom_p < proc_h and y_bottom_p > anchor:
+                    if is_ui_row[y_bottom_p]:
+                        y_bottom_p += 1
+                    else:
+                        break
+                # 若底部仍包含 UI 行，从下往上剥离（只剥离下方连续 UI 行）
+                while y_bottom_p > anchor + 10 and is_ui_row[y_bottom_p - 1]:
+                    y_bottom_p -= 1
+
+                # 修剪顶部残影
                 while y_top_p < y_bottom_p - 2 and is_ui_row[y_top_p]:
                     y_top_p += 1
-                while y_bottom_p > y_top_p + 2 and is_ui_row[y_bottom_p - 1]:
-                    y_bottom_p -= 1
 
             x1 = int(round(x_left_p / scale))
             x2 = int(round(x_right_p / scale))
@@ -796,15 +814,16 @@ class ScreenshotExtractorApp:
                     peak_y1 = sy1 + int(np.argmax(prof))
                     y1 = min(H - 2, peak_y1 + 1)
 
+            # 底部只向上吸附，禁止再向下拉入文字行
             sy1 = max(0, y2 - 8)
-            sy2 = min(H, y2 + 5)
+            sy2 = min(H, y2 + 2)
             if sy2 > sy1 and wx2 > wx1:
                 prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
                 if prof.max() > 6.0:
                     peak_y2 = sy1 + int(np.argmax(prof))
-                    y2 = max(y1 + 2, min(y2 + 2, peak_y2 - 1))
+                    y2 = max(y1 + 2, min(y2, peak_y2 - 1))
 
-            # 内缩去掉圆角/投影抗锯齿，保留最大矩形区域
+            # 内缩去掉圆角/投影抗锯齿，输出圆角照片的最大外切矩形
             inset_x = max(2, int(W * 0.0015))
             inset_y = max(2, int(H * 0.0015))
             x1 = min(max(0, x1 + inset_x), W - 2)
