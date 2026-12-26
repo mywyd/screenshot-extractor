@@ -582,7 +582,7 @@ class ScreenshotExtractorApp:
             small_f = small.astype(np.float32)
             diff_bg = np.abs(small_f - mask_bgr[None, None, :]).mean(axis=2)
 
-            # 白/浅灰 UI 画布、浅色卡片、工具栏背景
+            # 白/浅灰 UI 画布与阴影像素
             is_canvas_pix = (
                 ((val >= 225.0) & (sat <= 16.0) & (grad <= 14.0)) |
                 ((diff_bg < 18.0) & (sat <= 16.0) & (grad <= 14.0))
@@ -620,7 +620,7 @@ class ScreenshotExtractorApp:
                     x_left_p, x_right_p = int(proc_w * 0.08), int(proc_w * 0.92)
                     y_top_p, y_bottom_p = cy1, cy2
             else:
-                # 1. 中段高度带定位主图左右跨度（保持上一版有效逻辑）
+                # 1. 中段高度带定位主图左右跨度
                 my1 = int(proc_h * 0.34)
                 my2 = int(proc_h * 0.66)
                 if my2 <= my1:
@@ -644,7 +644,6 @@ class ScreenshotExtractorApp:
                 x_left_p = max(0, min(proc_w - 1, int(x_left_p)))
                 x_right_p = max(x_left_p + 2, min(proc_w, int(x_right_p)))
 
-                # 中段带内用竖直梯度微调左右边界
                 for side in ("left", "right"):
                     if side == "left":
                         s1 = max(0, x_left_p - 8)
@@ -663,7 +662,7 @@ class ScreenshotExtractorApp:
 
                 span_w = max(1, x_right_p - x_left_p)
 
-                # 2. 从照片中心向上/向下扫描，严格区分主照片行与上下淡预览/文字/灰底
+                # 2. 上下边界判定：严格识别浅灰蒙层上的稀疏文字行
                 s1 = x_left_p + int(span_w * 0.03)
                 s2 = x_left_p + int(span_w * 0.10)
                 s3 = x_right_p - int(span_w * 0.10)
@@ -683,18 +682,42 @@ class ScreenshotExtractorApp:
                 side_photo = (left_photo + right_photo) * 0.5
 
                 core_photo = fg_photo[:, in_x1:in_x2].mean(axis=1)
-                core_color_dark = (
-                    ((sat[:, in_x1:in_x2] > 22.0) |
-                     (val[:, in_x1:in_x2] < 140.0)).mean(axis=1)
+                core_sat = sat[:, in_x1:in_x2]
+                core_val = val[:, in_x1:in_x2]
+                core_grad = grad[:, in_x1:in_x2]
+
+                core_color_ratio = (core_sat > 28.0).mean(axis=1)
+                core_dark_ratio = (core_val < 125.0).mean(axis=1)
+                core_flat_light = (
+                    (core_sat <= 18.0) & (core_val >= 185.0) & (core_grad <= 20.0)
+                ).mean(axis=1)
+                core_text_ratio = (
+                    (core_val >= 105.0) & (core_val < 185.0) & (core_sat <= 18.0)
+                ).mean(axis=1)
+
+                # 浅灰蒙层+稀疏文字/工具栏行
+                is_text_or_ui_row = (
+                    (core_flat_light > 0.56) &
+                    (core_color_ratio < 0.055) &
+                    (core_dark_ratio < 0.14)
+                ) | (
+                    (core_color_ratio < 0.035) &
+                    (core_dark_ratio < 0.03) &
+                    (core_text_ratio > 0.01) &
+                    (core_text_ratio < 0.32) &
+                    (core_flat_light > 0.45)
                 )
+
+                core_color_dark = ((core_sat > 22.0) | (core_val < 140.0)).mean(axis=1)
 
                 is_main_row = (
                     (core_photo > 0.40) &
                     (side_photo > 0.22) &
-                    ((core_color_dark > 0.08) | (core_photo > 0.55))
+                    ((core_color_dark > 0.08) | (core_photo > 0.55)) &
+                    (~is_text_or_ui_row)
                 )
 
-                # 从画面中心向上扫描，连续 2 行不是主照片即停
+                # 从中心向上扫描
                 cym = proc_h // 2
                 y_top_p = 0
                 false_run = 0
@@ -713,7 +736,7 @@ class ScreenshotExtractorApp:
                         else:
                             y_top_p = idx
 
-                # 从画面中心向下扫描，连续 2 行不是主照片即停（绝不跨过白间隙带入文字/工具栏）
+                # 从中心向下扫描：连续 2 行非主图立即停止
                 y_bottom_p = proc_h
                 false_run = 0
                 started = False
@@ -732,13 +755,11 @@ class ScreenshotExtractorApp:
                             y_bottom_p = idx + 1
 
                 if y_bottom_p - y_top_p < proc_h * 0.25:
-                    # 兜底：只用核心前景高占比
-                    is_main_row = (core_photo > 0.52) & (side_photo > 0.15)
+                    is_main_row = (core_photo > 0.52) & (side_photo > 0.15) & (~is_text_or_ui_row)
                     y_top_p, y_bottom_p = cls.longest_true_run(
                         is_main_row, bridge_gap=1, anchor=cym
                     )
 
-            # 映射回原图
             x1 = int(round(x_left_p / scale))
             x2 = int(round(x_right_p / scale))
             y1 = int(round(y_top_p / scale))
@@ -749,7 +770,6 @@ class ScreenshotExtractorApp:
             y1 = max(0, min(H - 1, y1))
             y2 = max(y1 + 1, min(H, y2))
 
-            # 全分辨率直边精修：圆角矩形还原为最大外切矩形
             full_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
             full_gx = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 1, 0, ksize=3))
             full_gy = np.abs(cv2.Sobel(full_gray, cv2.CV_32F, 0, 1, ksize=3))
@@ -759,16 +779,16 @@ class ScreenshotExtractorApp:
             if hy2 <= hy1:
                 hy1, hy2 = y1, y2
 
-            sx1 = max(0, x1 - 16)
-            sx2 = min(W, x1 + 17)
+            sx1 = max(0, x1 - 12)
+            sx2 = min(W, x1 + 13)
             if sx2 > sx1 and hy2 > hy1:
                 prof = full_gx[hy1:hy2, sx1:sx2].mean(axis=0)
                 if prof.max() > 6.0:
                     peak_x1 = sx1 + int(np.argmax(prof))
                     x1 = min(W - 2, peak_x1 + 1)
 
-            sx1 = max(0, x2 - 16)
-            sx2 = min(W, x2 + 17)
+            sx1 = max(0, x2 - 12)
+            sx2 = min(W, x2 + 13)
             if sx2 > sx1 and hy2 > hy1:
                 prof = full_gx[hy1:hy2, sx1:sx2].mean(axis=0)
                 if prof.max() > 6.0:
@@ -780,23 +800,23 @@ class ScreenshotExtractorApp:
             if wx2 <= wx1:
                 wx1, wx2 = x1, x2
 
-            sy1 = max(0, y1 - 16)
-            sy2 = min(H, y1 + 17)
+            sy1 = max(0, y1 - 10)
+            sy2 = min(H, y1 + 11)
             if sy2 > sy1 and wx2 > wx1:
                 prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
                 if prof.max() > 6.0:
                     peak_y1 = sy1 + int(np.argmax(prof))
                     y1 = min(H - 2, peak_y1 + 1)
 
-            sy1 = max(0, y2 - 16)
-            sy2 = min(H, y2 + 17)
+            # 底部吸附窗口收紧，避免被下方文字/工具栏边缘拉下去
+            sy1 = max(0, y2 - 8)
+            sy2 = min(H, y2 + 5)
             if sy2 > sy1 and wx2 > wx1:
                 prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
                 if prof.max() > 6.0:
                     peak_y2 = sy1 + int(np.argmax(prof))
-                    y2 = max(y1 + 2, peak_y2 - 1)
+                    y2 = max(y1 + 2, min(y2 + 2, peak_y2 - 1))
 
-            # 内缩 2~3px 去掉投影/圆角抗锯齿
             inset_x = max(2, int(W * 0.0015))
             inset_y = max(2, int(H * 0.0015))
             x1 = min(max(0, x1 + inset_x), W - 2)
