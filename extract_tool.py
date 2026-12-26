@@ -590,167 +590,216 @@ class ScreenshotExtractorApp:
             )
             fg_photo = (~is_canvas_pix).astype(np.float32)
 
-            cy1 = int(proc_h * 0.22)
-            cy2 = int(proc_h * 0.78)
-            cx1 = int(proc_w * 0.20)
-            cx2 = int(proc_w * 0.80)
-            if cy2 <= cy1:
-                cy1, cy2 = 0, proc_h
-            if cx2 <= cx1:
-                cx1, cx2 = 0, proc_w
+            card_detected = False
+            x_left_p = 0
+            y_top_p = 0
+            x_right_p = proc_w
+            y_bottom_p = proc_h
 
-            center_color = float((sat[cy1:cy2, cx1:cx2] > 25.0).mean())
-            center_canvas = float(is_canvas_pix[cy1:cy2, cx1:cx2].mean())
-            center_dark = float((val[cy1:cy2, cx1:cx2] < 170.0).mean())
-            is_true_doc = (center_color < 0.025) and (center_canvas > 0.55) and (center_dark < 0.12)
+            # ---------- 新增：白底卡片/插画/文档整体检测 ----------
+            if mask_val < 251.0:
+                card_white = (
+                    (val >= min(253.0, mask_val + 4.0)) &
+                    (sat <= 8.0) &
+                    (np.abs(B - R) <= 6.0)
+                )
+                card_region = (fg_photo > 0.5) | card_white
 
-            if is_true_doc:
-                k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-                text_u8 = cv2.morphologyEx(fg_photo.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_open)
-                idxs_y = np.where(text_u8.sum(axis=1) > 255 * 2)[0]
-                idxs_x = np.where(text_u8.sum(axis=0) > 255 * 2)[0]
-                if len(idxs_y) > 0 and len(idxs_x) > 0:
-                    pad_y = int(proc_h * 0.06)
-                    pad_x = int(proc_w * 0.05)
-                    y_top_p = max(0, int(idxs_y[0]) - pad_y)
-                    y_bottom_p = min(proc_h, int(idxs_y[-1]) + pad_y + 1)
-                    x_left_p = max(0, int(idxs_x[0]) - pad_x)
-                    x_right_p = min(proc_w, int(idxs_x[-1]) + pad_x + 1)
+                reg_u8 = (card_region.astype(np.uint8)) * 255
+                k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+                reg_open = cv2.morphologyEx(reg_u8, cv2.MORPH_OPEN, k_open)
+                k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+                reg_clean = cv2.morphologyEx(reg_open, cv2.MORPH_CLOSE, k_close)
+
+                contours, _ = cv2.findContours(reg_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                best_card = None
+                best_score = -1.0
+                total_area = float(proc_w * proc_h)
+
+                for cnt in contours:
+                    bx, by, bw, bh = cv2.boundingRect(cnt)
+                    area_ratio = (bw * bh) / total_area
+                    if area_ratio < 0.12 or area_ratio > 0.96:
+                        continue
+                    if bw < proc_w * 0.35 or bh < proc_h * 0.25:
+                        continue
+
+                    cx1, cy1 = bx, by
+                    cx2, cy2 = bx + bw, by + bh
+                    if not (cx1 <= proc_w * 0.55 and cx2 >= proc_w * 0.45 and
+                            cy1 <= proc_h * 0.55 and cy2 >= proc_h * 0.45):
+                        continue
+
+                    center_dist = abs((cx1 + cx2) / 2.0 / proc_w - 0.5) + abs((cy1 + cy2) / 2.0 / proc_h - 0.5)
+                    score = area_ratio - center_dist * 0.5
+                    if score > best_score:
+                        best_score = score
+                        best_card = (cx1, cy1, cx2, cy2)
+
+                if best_card is not None:
+                    cx1, cy1, cx2, cy2 = best_card
+                    white_ratio = float(card_white[cy1:cy2, cx1:cx2].mean())
+                    # 主卡片内部有大量白色留白 => 白底插画/卡片/文档
+                    if white_ratio > 0.20 and (cx2 - cx1) >= proc_w * 0.35 and (cy2 - cy1) >= proc_h * 0.25:
+                        x_left_p, y_top_p, x_right_p, y_bottom_p = cx1, cy1, cx2, cy2
+                        card_detected = True
+
+            if not card_detected:
+                # ---------- 保留上一版已验证有效的满幅照片/白底文档逻辑 ----------
+                cy1 = int(proc_h * 0.22)
+                cy2 = int(proc_h * 0.78)
+                cx1 = int(proc_w * 0.20)
+                cx2 = int(proc_w * 0.80)
+                if cy2 <= cy1:
+                    cy1, cy2 = 0, proc_h
+                if cx2 <= cx1:
+                    cx1, cx2 = 0, proc_w
+
+                center_color = float((sat[cy1:cy2, cx1:cx2] > 25.0).mean())
+                center_canvas = float(is_canvas_pix[cy1:cy2, cx1:cx2].mean())
+                center_dark = float((val[cy1:cy2, cx1:cx2] < 170.0).mean())
+                is_true_doc = (center_color < 0.025) and (center_canvas > 0.55) and (center_dark < 0.12)
+
+                if is_true_doc:
+                    k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+                    text_u8 = cv2.morphologyEx(fg_photo.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_open)
+                    idxs_y = np.where(text_u8.sum(axis=1) > 255 * 2)[0]
+                    idxs_x = np.where(text_u8.sum(axis=0) > 255 * 2)[0]
+                    if len(idxs_y) > 0 and len(idxs_x) > 0:
+                        pad_y = int(proc_h * 0.06)
+                        pad_x = int(proc_w * 0.05)
+                        y_top_p = max(0, int(idxs_y[0]) - pad_y)
+                        y_bottom_p = min(proc_h, int(idxs_y[-1]) + pad_y + 1)
+                        x_left_p = max(0, int(idxs_x[0]) - pad_x)
+                        x_right_p = min(proc_w, int(idxs_x[-1]) + pad_x + 1)
+                    else:
+                        x_left_p, x_right_p = int(proc_w * 0.08), int(proc_w * 0.92)
+                        y_top_p, y_bottom_p = cy1, cy2
                 else:
-                    x_left_p, x_right_p = int(proc_w * 0.08), int(proc_w * 0.92)
-                    y_top_p, y_bottom_p = cy1, cy2
-            else:
-                # 1. 中段高度带定位主图左右跨度
-                my1 = int(proc_h * 0.34)
-                my2 = int(proc_h * 0.66)
-                if my2 <= my1:
-                    my1, my2 = int(proc_h * 0.25), int(proc_h * 0.75)
-                col_fg = fg_photo[my1:my2, :].mean(axis=0)
-                col_s = np.convolve(col_fg, np.ones(5, dtype=np.float32) / 5.0, mode="same")
+                    my1 = int(proc_h * 0.34)
+                    my2 = int(proc_h * 0.66)
+                    if my2 <= my1:
+                        my1, my2 = int(proc_h * 0.25), int(proc_h * 0.75)
+                    col_fg = fg_photo[my1:my2, :].mean(axis=0)
+                    col_s = np.convolve(col_fg, np.ones(5, dtype=np.float32) / 5.0, mode="same")
 
-                col_mask = col_s > 0.28
-                x_left_p, x_right_p = cls.longest_true_run(col_mask, bridge_gap=6, anchor=proc_w // 2)
+                    col_mask = col_s > 0.28
+                    x_left_p, x_right_p = cls.longest_true_run(col_mask, bridge_gap=6, anchor=proc_w // 2)
 
-                if x_right_p - x_left_p < proc_w * 0.35:
-                    col_gx = gx[my1:my2, :].mean(axis=0)
-                    col_gx_s = np.convolve(col_gx, np.ones(5, dtype=np.float32) / 5.0, mode="same")
-                    left_min = max(2, int(proc_w * 0.015))
-                    left_max = max(left_min + 1, int(proc_w * 0.25))
-                    right_min = min(proc_w - 3, int(proc_w * 0.75))
-                    right_max = min(proc_w - 2, int(proc_w * 0.985))
-                    x_left_p = left_min + int(np.argmax(col_gx_s[left_min:left_max])) if left_max > left_min else int(proc_w * 0.05)
-                    x_right_p = right_min + int(np.argmax(col_gx_s[right_min:right_max])) if right_max > right_min else int(proc_w * 0.95)
+                    if x_right_p - x_left_p < proc_w * 0.35:
+                        col_gx = gx[my1:my2, :].mean(axis=0)
+                        col_gx_s = np.convolve(col_gx, np.ones(5, dtype=np.float32) / 5.0, mode="same")
+                        left_min = max(2, int(proc_w * 0.015))
+                        left_max = max(left_min + 1, int(proc_w * 0.25))
+                        right_min = min(proc_w - 3, int(proc_w * 0.75))
+                        right_max = min(proc_w - 2, int(proc_w * 0.985))
+                        x_left_p = left_min + int(np.argmax(col_gx_s[left_min:left_max])) if left_max > left_min else int(proc_w * 0.05)
+                        x_right_p = right_min + int(np.argmax(col_gx_s[right_min:right_max])) if right_max > right_min else int(proc_w * 0.95)
 
-                x_left_p = max(0, min(proc_w - 1, int(x_left_p)))
-                x_right_p = max(x_left_p + 2, min(proc_w, int(x_right_p)))
+                    x_left_p = max(0, min(proc_w - 1, int(x_left_p)))
+                    x_right_p = max(x_left_p + 2, min(proc_w, int(x_right_p)))
 
-                for side in ("left", "right"):
-                    if side == "left":
-                        s1 = max(0, x_left_p - 8)
-                        s2 = min(proc_w, x_left_p + 9)
-                    else:
-                        s1 = max(0, x_right_p - 8)
-                        s2 = min(proc_w, x_right_p + 9)
-                    if s2 > s1:
-                        prof = gx[my1:my2, s1:s2].mean(axis=0)
-                        if prof.max() > 6.0:
-                            peak = s1 + int(np.argmax(prof))
-                            if side == "left":
-                                x_left_p = min(proc_w - 2, peak + 1)
-                            else:
-                                x_right_p = max(x_left_p + 2, peak - 1)
+                    for side in ("left", "right"):
+                        if side == "left":
+                            s1 = max(0, x_left_p - 8)
+                            s2 = min(proc_w, x_left_p + 9)
+                        else:
+                            s1 = max(0, x_right_p - 8)
+                            s2 = min(proc_w, x_right_p + 9)
+                        if s2 > s1:
+                            prof = gx[my1:my2, s1:s2].mean(axis=0)
+                            if prof.max() > 6.0:
+                                peak = s1 + int(np.argmax(prof))
+                                if side == "left":
+                                    x_left_p = min(proc_w - 2, peak + 1)
+                                else:
+                                    x_right_p = max(x_left_p + 2, peak - 1)
 
-                span_w = max(1, x_right_p - x_left_p)
+                    span_w = max(1, x_right_p - x_left_p)
 
-                # 2. 上下边界判定
-                s1 = x_left_p + int(span_w * 0.03)
-                s2 = max(s1 + 2, x_left_p + int(span_w * 0.11))
-                s3 = min(x_right_p - 2, x_right_p - int(span_w * 0.11))
-                s4 = max(s3 + 2, x_right_p - int(span_w * 0.03))
-                s2 = min(s2, x_right_p)
-                s3 = max(s3, x_left_p)
+                    s1 = x_left_p + int(span_w * 0.03)
+                    s2 = max(s1 + 2, x_left_p + int(span_w * 0.11))
+                    s3 = min(x_right_p - 2, x_right_p - int(span_w * 0.11))
+                    s4 = max(s3 + 2, x_right_p - int(span_w * 0.03))
+                    s2 = min(s2, x_right_p)
+                    s3 = max(s3, x_left_p)
 
-                in_x1 = x_left_p + int(span_w * 0.12)
-                in_x2 = x_right_p - int(span_w * 0.12)
-                if in_x2 <= in_x1:
-                    in_x1, in_x2 = x_left_p, x_right_p
+                    in_x1 = x_left_p + int(span_w * 0.12)
+                    in_x2 = x_right_p - int(span_w * 0.12)
+                    if in_x2 <= in_x1:
+                        in_x1, in_x2 = x_left_p, x_right_p
 
-                # 中性白/浅灰阴影像素（排除暖米色墙面 B-R 偏大、排除蓝帽彩色）
-                ui_light_pix = (
-                    (sat <= 22.0) &
-                    (val >= 175.0) &
-                    (np.abs(B - R) <= 12.0)
-                )
-
-                left_ui = ui_light_pix[:, s1:s2].mean(axis=1)
-                right_ui = ui_light_pix[:, s3:s4].mean(axis=1)
-                side_ui = (left_ui + right_ui) * 0.5
-
-                core_light = ui_light_pix[:, in_x1:in_x2].mean(axis=1)
-                core_color = (sat[:, in_x1:in_x2] > 28.0).mean(axis=1)
-                core_deep_dark = (val[:, in_x1:in_x2] < 95.0).mean(axis=1)
-
-                # 核心判据：主图左右 3%~11% 条带若是中性白/浅灰，说明这一行已经不在主图跨度内
-                # （顶部淡化预览比主图窄，左右条带必为白画布；主图顶部是暖色墙+蓝帽，side_ui 很低）
-                is_ui_row = (
-                    (side_ui > 0.55) |
-                    (
-                        (core_light > 0.50) &
-                        (side_ui > 0.42) &
-                        (core_color < 0.08) &
-                        (core_deep_dark < 0.06)
-                    ) |
-                    (
-                        (core_light > 0.72) &
-                        (core_color < 0.04) &
-                        (core_deep_dark < 0.04)
+                    ui_light_pix = (
+                        (sat <= 22.0) &
+                        (val >= 175.0) &
+                        (np.abs(B - R) <= 12.0)
                     )
-                )
 
-                ay1 = int(proc_h * 0.30)
-                ay2 = int(proc_h * 0.70)
-                if ay2 <= ay1:
-                    ay1, ay2 = 0, proc_h
-                photo_score = core_color + core_deep_dark + (1.0 - core_light)
-                anchor = ay1 + int(np.argmax(photo_score[ay1:ay2]))
+                    left_ui = ui_light_pix[:, s1:s2].mean(axis=1)
+                    right_ui = ui_light_pix[:, s3:s4].mean(axis=1)
+                    side_ui = (left_ui + right_ui) * 0.5
 
-                # 向上扫描：连续 2 行 UI/侧带白即停
-                y_top_p = 0
-                run = 0
-                found_up = False
-                for idx in range(anchor, -1, -1):
-                    if is_ui_row[idx]:
-                        run += 1
-                        if run >= 2:
-                            y_top_p = idx + run
-                            found_up = True
-                            break
-                    else:
-                        run = 0
-                if not found_up:
+                    core_light = ui_light_pix[:, in_x1:in_x2].mean(axis=1)
+                    core_color = (sat[:, in_x1:in_x2] > 28.0).mean(axis=1)
+                    core_deep_dark = (val[:, in_x1:in_x2] < 95.0).mean(axis=1)
+
+                    is_ui_row = (
+                        (side_ui > 0.55) |
+                        (
+                            (core_light > 0.50) &
+                            (side_ui > 0.42) &
+                            (core_color < 0.08) &
+                            (core_deep_dark < 0.06)
+                        ) |
+                        (
+                            (core_light > 0.72) &
+                            (core_color < 0.04) &
+                            (core_deep_dark < 0.04)
+                        )
+                    )
+
+                    ay1 = int(proc_h * 0.30)
+                    ay2 = int(proc_h * 0.70)
+                    if ay2 <= ay1:
+                        ay1, ay2 = 0, proc_h
+                    photo_score = core_color + core_deep_dark + (1.0 - core_light)
+                    anchor = ay1 + int(np.argmax(photo_score[ay1:ay2]))
+
                     y_top_p = 0
+                    run = 0
+                    found_up = False
+                    for idx in range(anchor, -1, -1):
+                        if is_ui_row[idx]:
+                            run += 1
+                            if run >= 2:
+                                y_top_p = idx + run
+                                found_up = True
+                                break
+                        else:
+                            run = 0
+                    if not found_up:
+                        y_top_p = 0
 
-                # 向下扫描：保持上一版有效逻辑
-                y_bottom_p = proc_h
-                run = 0
-                found_down = False
-                for idx in range(anchor, proc_h):
-                    if is_ui_row[idx]:
-                        run += 1
-                        if run >= 2:
-                            y_bottom_p = idx - run + 1
-                            found_down = True
-                            break
-                    else:
-                        run = 0
-                if not found_down:
                     y_bottom_p = proc_h
+                    run = 0
+                    found_down = False
+                    for idx in range(anchor, proc_h):
+                        if is_ui_row[idx]:
+                            run += 1
+                            if run >= 2:
+                                y_bottom_p = idx - run + 1
+                                found_down = True
+                                break
+                        else:
+                            run = 0
+                    if not found_down:
+                        y_bottom_p = proc_h
 
-                while y_bottom_p > anchor + 10 and is_ui_row[y_bottom_p - 1]:
-                    y_bottom_p -= 1
+                    while y_bottom_p > anchor + 10 and is_ui_row[y_bottom_p - 1]:
+                        y_bottom_p -= 1
 
-                while y_top_p < y_bottom_p - 2 and is_ui_row[y_top_p]:
-                    y_top_p += 1
+                    while y_top_p < y_bottom_p - 2 and is_ui_row[y_top_p]:
+                        y_top_p += 1
 
             x1 = int(round(x_left_p / scale))
             x2 = int(round(x_right_p / scale))
