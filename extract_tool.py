@@ -561,8 +561,8 @@ class ScreenshotExtractorApp:
         if white_frac < 0.26:
             return None
 
-        # 恢复已验证有效的彩色插画核心阈值
-        strong = (sat > 28.0) | (val < 155.0)
+        # 主体轮廓只认彩色或极深导管，排除灰色文章文字
+        strong = (sat > 22.0) | (val < 100.0)
         strong_u8 = strong.astype(np.uint8) * 255
 
         k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
@@ -605,7 +605,6 @@ class ScreenshotExtractorApp:
         bx1, by1 = int(bx), int(by)
         bx2, by2 = int(bx + bw), int(by + bh)
 
-        # 顶部找黑色导管用深色；左右用彩色或深色
         dark_pix = (val < 185.0)
         content_pix = (sat > 18.0) | (val < 155.0)
 
@@ -626,7 +625,6 @@ class ScreenshotExtractorApp:
                 if gap >= 4:
                     break
 
-        # 底部：只认强彩色或深色，严格排除灰色文章文字
         bottom_p = by2
         gap = 0
         max_down = min(proc_h - 1, by2 + int(proc_h * 0.12))
@@ -658,7 +656,6 @@ class ScreenshotExtractorApp:
                 if gap >= 2:
                     break
 
-        # 左右找浅绿标签
         v1 = max(0, min(proc_h - 1, top_p + int((bottom_p - top_p) * 0.05)))
         v2 = max(v1 + 1, min(proc_h, bottom_p - int((bottom_p - top_p) * 0.05)))
         if v2 <= v1:
@@ -688,10 +685,29 @@ class ScreenshotExtractorApp:
                 if gap >= 5:
                     break
 
-        # 只补少量严格纯白边距，绝不带入灰底/文章文字
+        # 底部右侧回剥灰色文章文字残行
+        if right_p - left_p > 30:
+            tx1 = left_p + int((right_p - left_p) * 0.35)
+            tx2 = right_p - max(2, int((right_p - left_p) * 0.03))
+            if tx2 > tx1 + 2:
+                max_trim = max(6, int(proc_h * 0.035))
+                for _ in range(max_trim):
+                    if bottom_p <= top_p + int(proc_h * 0.15):
+                        break
+                    r = bottom_p - 1
+                    rsat = sat[r, tx1:tx2]
+                    rval = val[r, tx1:tx2]
+                    rwhite = float(pure_white[r, tx1:tx2].mean())
+                    rgray = float(((rsat <= 10.0) & (rval >= 95.0) & (rval <= 225.0)).mean())
+                    rcol = float((rsat > 15.0).mean())
+                    if rwhite > 0.80 or (rgray > 0.008 and rcol < 0.02):
+                        bottom_p -= 1
+                    else:
+                        break
+
         pad_x_max = int(proc_w * 0.015)
         pad_y_max_top = int(proc_h * 0.015)
-        pad_y_max_bottom = int(proc_h * 0.006)
+        pad_y_max_bottom = int(proc_h * 0.005)
         pure_white_strict = (val >= 244.0) & (sat <= 8.0)
 
         add_l = 0
@@ -741,11 +757,13 @@ class ScreenshotExtractorApp:
         y1 = max(0, min(H - 2, y1))
         y2 = max(y1 + 2, min(H, y2))
 
-        inset = 2
-        x1 = min(max(0, x1 + inset), W - 2)
-        y1 = min(max(0, y1 + inset), H - 2)
-        x2 = max(x1 + 2, min(W, x2 - inset))
-        y2 = max(y1 + 2, min(H, y2 - inset))
+        inset_x = 2
+        inset_y_top = 2
+        inset_y_bottom = max(3, int(H * 0.002))
+        x1 = min(max(0, x1 + inset_x), W - 2)
+        y1 = min(max(0, y1 + inset_y_top), H - 2)
+        x2 = max(x1 + 2, min(W, x2 - inset_x))
+        y2 = max(y1 + 2, min(H, y2 - inset_y_bottom))
 
         w = max(1, min(W - x1, x2 - x1))
         h = max(1, min(H - y1, y2 - y1))
