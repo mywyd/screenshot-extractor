@@ -539,42 +539,26 @@ class ScreenshotExtractorApp:
 
         return max(runs, key=lambda r: r[1] - r[0])
 
-    @classmethod
-    def _plateau_edge(cls, prof, max_len, default_pad):
-        """
-        从内容边界向外，沿着白边距走，遇到亮度相对平台下降时停止，即卡片阴影内边缘。
-        """
-        n = len(prof)
-        if n == 0 or max_len <= 0:
-            return default_pad
-
-        limit = min(n, max_len)
+    @staticmethod
+    def _white_margin_outward(prof, max_len):
+        if max_len <= 2 or len(prof) == 0:
+            return 0
+        limit = min(len(prof), max_len)
         p = prof[:limit].astype(np.float32)
         if p.size >= 5:
-            k = np.ones(5, dtype=np.float32) / 5.0
-            p = np.convolve(p, k, mode="same")
+            p = np.convolve(p, np.ones(5, dtype=np.float32) / 5.0, mode="same")
 
-        # 估算白色内边距亮度平台：取前 20 像素的较高分位
-        head = p[:min(p.size, 20)]
-        plateau = float(np.percentile(head, 85))
+        white_th = 244.0
+        i = 0
+        while i < p.size and p[i] < white_th:
+            i += 1
+        if i >= p.size:
+            return min(limit - 1, max(2, int(limit * 0.5)))
 
-        entered_idx = None
-        for i in range(0, p.size):
-            if p[i] >= plateau - 4.0:
-                entered_idx = i
-                break
-
-        if entered_idx is None:
-            return min(default_pad, limit - 1)
-
-        # 在白色平台内继续向外，出现下降即为卡片圆角阴影内边缘
-        for j in range(entered_idx, p.size):
-            if p[j] < plateau - 2.0:
-                return max(0, j - 1)
-            if j + 2 < p.size and p[j + 2] < plateau - 1.8 and p[j + 1] < plateau - 1.5:
-                return max(0, j)
-
-        return min(entered_idx + default_pad, limit - 1)
+        j = i
+        while j < p.size and p[j] >= white_th - 2.0:
+            j += 1
+        return min(j, limit)
 
     @classmethod
     def extract_white_card_full(cls, img):
@@ -598,193 +582,202 @@ class ScreenshotExtractorApp:
         if white_frac < 0.26:
             return None
 
-        # 净主体轮廓：保留黑色导管/彩色插画/浅绿标签，开运算去细灰文字，小闭运算不桥接外部
-        strong = (sat > 18.0) | (val < 175.0)
-        strong_u8 = strong.astype(np.uint8) * 255
+        # 核心前景：彩色插画或极深色导管，排除灰色文章文字/淡预览
+        core = ((sat > 30.0) & (val < 235.0)) | (val < 90.0)
+        core_u8 = core.astype(np.uint8) * 255
 
-        k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-        s_open = cv2.morphologyEx(strong_u8, cv2.MORPH_OPEN, k_open)
+        k_open = np.ones((2, 2), np.uint8)
+        s_open = cv2.morphologyEx(core_u8, cv2.MORPH_OPEN, k_open)
 
-        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))
         s_close = cv2.morphologyEx(s_open, cv2.MORPH_CLOSE, k_close)
 
         contours, _ = cv2.findContours(s_close, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         total_area = float(proc_w * proc_h)
-        best = None
-        best_score = -1.0
+
+        bx1, by1 = proc_w, proc_h
+        bx2, by2 = 0, 0
+        found = False
 
         for cnt in contours:
             bx, by, bw, bh = cv2.boundingRect(cnt)
-            ratio = (bw * bh) / total_area
-            if ratio < 0.03:
+            area = cv2.contourArea(cnt)
+            if area < total_area * 0.004:
                 continue
-            if bw < proc_w * 0.20 or bh < proc_h * 0.15:
-                continue
-
-            cx = (bx + bw / 2.0) / proc_w
-            cy = (by + bh / 2.0) / proc_h
-            center_dist = abs(cx - 0.5) + abs(cy - 0.5)
-
-            sub_sat = sat[by:by + bh, bx:bx + bw]
-            color_ratio = float((sub_sat > 15.0).mean())
-            if color_ratio < 0.03:
+            if bw < proc_w * 0.05 or bh < proc_h * 0.05:
                 continue
 
-            score = ratio * 2.0 + color_ratio * 0.5 - center_dist * 0.35
-            if score > best_score:
-                best_score = score
-                best = (bx, by, bw, bh)
+            # 排除顶部淡化预览这类亮而低对比的组件
+            if by + bh < proc_h * 0.20:
+                med_val = float(np.median(val[by:by + bh, bx:bx + bw]))
+                if med_val > 170.0:
+                    continue
 
-        if best is None:
+            bx1 = min(bx1, bx)
+            by1 = min(by1, by)
+            bx2 = max(bx2, bx + bw)
+            by2 = max(by2, by + bh)
+            found = True
+
+        if not found:
             return None
 
-        bx, by, bw, bh = best
-        bx1, by1, bx2, by2 = int(bx), int(by), int(bx + bw), int(by + bh)
+        bx1 = max(0, int(bx1))
+        by1 = max(0, int(by1))
+        bx2 = min(proc_w, int(bx2))
+        by2 = min(proc_h, int(by2))
 
-        # 内部纯白参考
-        sub_val = val[by1:by2, bx1:bx2]
-        white_vals = sub_val[sub_val >= 238.0]
-        ref_white = float(np.median(white_vals)) if white_vals.size > 50 else 250.0
-        ref_white = max(ref_white, 244.0)
-
-        # 精修内容包围盒：顶部找深色导管，底部找彩色/深色底座，左右找浅绿标签
-        dark_pix = (val < 190.0)
-        content_pix = (sat > 12.0) | (val < ref_white - 10.0)
-
-        scan_x1 = max(0, bx1 + int(bw * 0.05))
-        scan_x2 = min(proc_w, bx2 - int(bw * 0.05))
+        # 向上追踪深色导管弧顶
+        scan_x1 = bx1 + int((bx2 - bx1) * 0.05)
+        scan_x2 = bx2 - int((bx2 - bx1) * 0.05)
         if scan_x2 <= scan_x1:
             scan_x1, scan_x2 = bx1, bx2
 
-        # 向上
-        top_p = by1
+        content_y1 = by1
         gap = 0
-        max_up = max(0, by1 - int(proc_h * 0.18))
+        max_up = max(0, by1 - int(proc_h * 0.22))
+        dark_pix = (val < 165.0)
         for r in range(by1 - 1, max_up - 1, -1):
             if dark_pix[r, scan_x1:scan_x2].mean() > 0.0015:
-                top_p = r
+                content_y1 = r
                 gap = 0
             else:
                 gap += 1
                 if gap >= 4:
                     break
 
-        # 向下
-        bottom_p = by2
+        # 左右扩展包含浅绿标签
+        v1 = max(0, min(proc_h - 1, content_y1 + int((by2 - content_y1) * 0.05)))
+        v2 = max(v1 + 1, min(proc_h, by2 - int((by2 - content_y1) * 0.05)))
+        if v2 <= v1:
+            v1, v2 = max(0, content_y1), min(proc_h, by2)
+
+        content_pix = (sat > 12.0) | (val < 238.0)
+
+        content_x1 = bx1
         gap = 0
-        max_down = min(proc_h - 1, by2 + int(proc_h * 0.10))
-        sb_x1 = max(0, bx1)
-        sb_x2 = min(proc_w, bx2)
+        max_left = max(0, bx1 - int(proc_w * 0.16))
+        for c in range(bx1 - 1, max_left - 1, -1):
+            if content_pix[v1:v2, c].mean() > 0.002:
+                content_x1 = c
+                gap = 0
+            else:
+                gap += 1
+                if gap >= 4:
+                    break
+
+        content_x2 = bx2
+        gap = 0
+        max_right = min(proc_w - 1, bx2 + int(proc_w * 0.16))
+        for c in range(bx2, max_right + 1):
+            if content_pix[v1:v2, c].mean() > 0.002:
+                content_x2 = c + 1
+                gap = 0
+            else:
+                gap += 1
+                if gap >= 4:
+                    break
+
+        # 底部只扩展实心彩色/深色底座，遇到灰文字/纯白立即停
+        content_y2 = by2
+        gap = 0
+        max_down = min(proc_h - 1, by2 + int(proc_h * 0.08))
+        sb_x1 = max(0, content_x1)
+        sb_x2 = min(proc_w, content_x2)
         if sb_x2 <= sb_x1:
             sb_x1, sb_x2 = scan_x1, scan_x2
 
-        strong_bottom_pix = (sat > 12.0) | (val < 120.0)
-        gray_text_pix = (sat <= 8.0) & (val >= 120.0) & (val <= 220.0)
+        strong_bottom = (sat > 12.0) | (val < 100.0)
+        gray_text = (sat <= 8.0) & (val >= 110.0) & (val <= 220.0)
 
         for r in range(by2 + 1, max_down + 1):
             row_white = pure_white[r, sb_x1:sb_x2].mean()
-            if row_white > 0.78:
+            if row_white > 0.80:
                 break
-            row_sb = strong_bottom_pix[r, sb_x1:sb_x2].mean()
-            row_gray = gray_text_pix[r, sb_x1:sb_x2].mean()
-            if row_gray > 0.008 and row_sb < 0.02:
+            row_sb = strong_bottom[r, sb_x1:sb_x2].mean()
+            row_gray = gray_text[r, sb_x1:sb_x2].mean()
+            if row_gray > 0.005 and row_sb < 0.01:
                 break
-            if row_sb > 0.02:
-                bottom_p = r + 1
+            if row_sb > 0.002:
+                content_y2 = r + 1
                 gap = 0
             else:
                 gap += 1
                 if gap >= 2:
                     break
 
-        # 左右
-        v1 = max(0, min(proc_h - 1, top_p + int((bottom_p - top_p) * 0.05)))
-        v2 = max(v1 + 1, min(proc_h, bottom_p - int((bottom_p - top_p) * 0.05)))
-        if v2 <= v1:
-            v1, v2 = max(0, top_p), min(proc_h, bottom_p)
+        if content_x2 - content_x1 < proc_w * 0.20 or content_y2 - content_y1 < proc_h * 0.15:
+            return None
 
-        left_p = bx1
-        gap = 0
-        max_left = max(0, bx1 - int(proc_w * 0.16))
-        for c in range(bx1 - 1, max_left - 1, -1):
-            if content_pix[v1:v2, c].mean() > 0.002:
-                left_p = c
-                gap = 0
-            else:
-                gap += 1
-                if gap >= 4:
-                    break
-
-        right_p = bx2
-        gap = 0
-        max_right = min(proc_w - 1, bx2 + int(proc_w * 0.16))
-        for c in range(bx2, max_right + 1):
-            if content_pix[v1:v2, c].mean() > 0.002:
-                right_p = c + 1
-                gap = 0
-            else:
-                gap += 1
-                if gap >= 4:
-                    break
-
-        # 用白色平台→阴影下降定位卡片真实内边缘
-        max_pad_x = int(proc_w * 0.08)
-        max_pad_y = int(proc_h * 0.08)
-
-        prof_l = val[ym1:ym2, :][:, :left_p + 1] if False else None
-        ym1 = max(0, top_p + int((bottom_p - top_p) * 0.25))
-        ym2 = min(proc_h, bottom_p - int((bottom_p - top_p) * 0.25))
+        # 左右卡片边缘：从内容边界向外找白色内边距结束/阴影开始
+        ym1 = max(0, content_y1 + int((content_y2 - content_y1) * 0.15))
+        ym2 = min(proc_h, content_y2 - int((content_y2 - content_y1) * 0.15))
         if ym2 <= ym1:
-            ym1, ym2 = max(0, top_p), min(proc_h, bottom_p)
+            ym1, ym2 = content_y1, content_y2
 
-        row_prof_l = val[ym1:ym2, :].mean(axis=0)
-        row_prof_r = val[ym1:ym2, :].mean(axis=0)
+        col_prof = val[ym1:ym2, :].mean(axis=0)
 
-        # 左：从 left_p 向左
-        l_arr = row_prof_l[:left_p + 1][::-1]
-        l_pad = cls._plateau_edge(l_arr, max_pad_x, int((right_p - left_p) * 0.045))
-        left_p = max(0, left_p - l_pad)
+        max_pad_x = int(proc_w * 0.08)
+        l_prof = col_prof[:content_x1 + 1][::-1]
+        pad_l = cls._white_margin_outward(l_prof, max_pad_x)
+        if pad_l < 2:
+            pad_l = min(max_pad_x, max(6, int(proc_w * 0.025)))
+        card_x1 = max(0, content_x1 - pad_l)
 
-        # 右：从 right_p 向右
-        r_arr = row_prof_r[right_p:]
-        r_pad = cls._plateau_edge(r_arr, max_pad_x, int((right_p - left_p) * 0.045))
-        right_p = min(proc_w, right_p + r_pad)
+        r_prof = col_prof[content_x2:]
+        pad_r = cls._white_margin_outward(r_prof, max_pad_x)
+        if pad_r < 2:
+            pad_r = min(max_pad_x, max(6, int(proc_w * 0.025)))
+        card_x2 = min(proc_w, content_x2 + pad_r)
 
-        # 顶/底：在左右内缩范围内用列平均
-        in_x1 = max(0, min(left_p, right_p - 1))
-        in_x2 = max(in_x1 + 1, min(proc_w, right_p))
-        if right_p - left_p > 20:
-            margin_x = int((right_p - left_p) * 0.08)
-            in_x1 = left_p + margin_x
-            in_x2 = right_p - margin_x
-            if in_x2 <= in_x1:
-                in_x1, in_x2 = left_p, right_p
+        if card_x2 - card_x1 < proc_w * 0.25:
+            return None
 
-        col_prof_t = val[:, in_x1:in_x2].mean(axis=1)
-        t_arr = col_prof_t[:top_p + 1][::-1]
-        t_pad = cls._plateau_edge(t_arr, max_pad_y, int((bottom_p - top_p) * 0.045))
-        top_p = max(0, top_p - t_pad)
+        # 上下卡片边缘：用卡片左右内侧窄条带，避开居中淡预览和文章文字
+        cw = card_x2 - card_x1
+        bw_narrow = max(4, int(cw * 0.025))
+        lx1 = min(proc_w - 2, card_x1 + int(cw * 0.015))
+        lx2 = min(proc_w, lx1 + bw_narrow)
+        rx2 = max(2, card_x2 - int(cw * 0.015))
+        rx1 = max(0, rx2 - bw_narrow)
 
-        b_arr = col_prof_t[bottom_p:]
-        b_pad = cls._plateau_edge(b_arr, max_pad_y, int((bottom_p - top_p) * 0.045))
-        bottom_p = min(proc_h, bottom_p + b_pad)
+        if lx2 <= lx1 + 1:
+            lx1, lx2 = card_x1, min(proc_w, card_x1 + bw_narrow)
+        if rx2 <= rx1 + 1:
+            rx1, rx2 = max(0, card_x2 - bw_narrow), card_x2
 
-        if right_p - left_p < proc_w * 0.20 or bottom_p - top_p < proc_h * 0.15:
+        row_prof = (val[:, lx1:lx2].mean(axis=1) + val[:, rx1:rx2].mean(axis=1)) * 0.5
+
+        max_pad_top = int(proc_h * 0.045)
+        t_prof = row_prof[:content_y1 + 1][::-1]
+        pad_t = cls._white_margin_outward(t_prof, max_pad_top)
+        if pad_t < 2:
+            pad_t = min(max_pad_top, max(4, int(proc_h * 0.02)))
+        card_y1 = max(0, content_y1 - pad_t)
+
+        max_pad_bottom = int(proc_h * 0.04)
+        b_prof = row_prof[content_y2:]
+        pad_b = cls._white_margin_outward(b_prof, max_pad_bottom)
+        if pad_b < 2:
+            pad_b = min(max_pad_bottom, max(4, int(proc_h * 0.018)))
+        card_y2 = min(proc_h, content_y2 + pad_b)
+
+        if card_y2 - card_y1 < proc_h * 0.15:
             return None
 
         inv = 1.0 / scale
-        x1 = int(round(left_p * inv))
-        x2 = int(round(right_p * inv))
-        y1 = int(round(top_p * inv))
-        y2 = int(round(bottom_p * inv))
+        x1 = int(round(card_x1 * inv))
+        x2 = int(round(card_x2 * inv))
+        y1 = int(round(card_y1 * inv))
+        y2 = int(round(card_y2 * inv))
 
         x1 = max(0, min(W - 2, x1))
         x2 = max(x1 + 2, min(W, x2))
         y1 = max(0, min(H - 2, y1))
         y2 = max(y1 + 2, min(H, y2))
 
-        # 内缩 2px 去掉圆角/阴影抗锯齿，保证不残留背景灰边
-        inset = 2
+        # 内缩 3px 去掉阴影外沿/圆角抗锯齿，避免残留灰背景
+        inset = max(3, int(W * 0.0018))
         x1 = min(max(0, x1 + inset), W - 2)
         y1 = min(max(0, y1 + inset), H - 2)
         x2 = max(x1 + 2, min(W, x2 - inset))
