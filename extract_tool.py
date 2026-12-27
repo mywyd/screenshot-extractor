@@ -561,7 +561,6 @@ class ScreenshotExtractorApp:
         if white_frac < 0.26:
             return None
 
-        # 主体轮廓只认彩色或极深导管，排除灰色文章文字
         strong = (sat > 22.0) | (val < 100.0)
         strong_u8 = strong.astype(np.uint8) * 255
 
@@ -604,6 +603,11 @@ class ScreenshotExtractorApp:
         bx, by, bw, bh = best
         bx1, by1 = int(bx), int(by)
         bx2, by2 = int(bx + bw), int(by + bh)
+
+        # 关键修复：满幅照片主体内部几乎没有纯白；白底插画卡片内部有大量白色留白
+        sub_white_frac = float(pure_white[by1:by2, bx1:bx2].mean())
+        if sub_white_frac < 0.12:
+            return None
 
         dark_pix = (val < 185.0)
         content_pix = (sat > 18.0) | (val < 155.0)
@@ -685,7 +689,6 @@ class ScreenshotExtractorApp:
                 if gap >= 5:
                     break
 
-        # 底部右侧回剥灰色文章文字残行
         if right_p - left_p > 30:
             tx1 = left_p + int((right_p - left_p) * 0.35)
             tx2 = right_p - max(2, int((right_p - left_p) * 0.03))
