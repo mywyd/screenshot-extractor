@@ -539,27 +539,6 @@ class ScreenshotExtractorApp:
 
         return max(runs, key=lambda r: r[1] - r[0])
 
-    @staticmethod
-    def _white_margin_outward(prof, max_len):
-        if max_len <= 2 or len(prof) == 0:
-            return 0
-        limit = min(len(prof), max_len)
-        p = prof[:limit].astype(np.float32)
-        if p.size >= 5:
-            p = np.convolve(p, np.ones(5, dtype=np.float32) / 5.0, mode="same")
-
-        white_th = 244.0
-        i = 0
-        while i < p.size and p[i] < white_th:
-            i += 1
-        if i >= p.size:
-            return min(limit - 1, max(2, int(limit * 0.5)))
-
-        j = i
-        while j < p.size and p[j] >= white_th - 2.0:
-            j += 1
-        return min(j, limit)
-
     @classmethod
     def extract_white_card_full(cls, img):
         H, W = img.shape[:2]
@@ -572,51 +551,46 @@ class ScreenshotExtractorApp:
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
-        pure_white = (val >= 244.0) & (sat <= 12.0)
+        pure_white = (val >= 242.0) & (sat <= 14.0)
         cy1, cy2 = int(proc_h * 0.15), int(proc_h * 0.85)
         cx1, cx2 = int(proc_w * 0.12), int(proc_w * 0.88)
         if cy2 <= cy1 or cx2 <= cx1:
             return None
 
         white_frac = float(pure_white[cy1:cy2, cx1:cx2].mean())
-        if white_frac < 0.26:
+        if white_frac < 0.20:
             return None
 
-        # 核心前景：彩色插画或极深色导管，排除灰色文章文字/淡预览
-        core = ((sat > 30.0) & (val < 235.0)) | (val < 90.0)
-        core_u8 = core.astype(np.uint8) * 255
+        strong = ((sat > 20.0) & (val < 250.0)) | (val < 130.0)
+        strong_u8 = strong.astype(np.uint8) * 255
 
-        k_open = np.ones((2, 2), np.uint8)
-        s_open = cv2.morphologyEx(core_u8, cv2.MORPH_OPEN, k_open)
+        k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        s_open = cv2.morphologyEx(strong_u8, cv2.MORPH_OPEN, k_open)
 
-        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))
-        s_close = cv2.morphologyEx(s_open, cv2.MORPH_CLOSE, k_close)
-
-        contours, _ = cv2.findContours(s_close, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(s_open, connectivity=8)
         total_area = float(proc_w * proc_h)
 
         bx1, by1 = proc_w, proc_h
         bx2, by2 = 0, 0
         found = False
 
-        for cnt in contours:
-            bx, by, bw, bh = cv2.boundingRect(cnt)
-            area = cv2.contourArea(cnt)
-            if area < total_area * 0.004:
+        for i in range(1, num_labels):
+            x, y, bw, bh, area = stats[i]
+            if area < total_area * 0.0008:
                 continue
-            if bw < proc_w * 0.05 or bh < proc_h * 0.05:
+            if bw < proc_w * 0.015 and bh < proc_h * 0.015:
                 continue
 
-            # 排除顶部淡化预览这类亮而低对比的组件
-            if by + bh < proc_h * 0.20:
-                med_val = float(np.median(val[by:by + bh, bx:bx + bw]))
-                if med_val > 170.0:
-                    continue
+            if y + bh < proc_h * 0.23:
+                continue
 
-            bx1 = min(bx1, bx)
-            by1 = min(by1, by)
-            bx2 = max(bx2, bx + bw)
-            by2 = max(by2, by + bh)
+            if y > proc_h * 0.88 and bh < proc_h * 0.06:
+                continue
+
+            bx1 = min(bx1, x)
+            by1 = min(by1, y)
+            bx2 = max(bx2, x + bw)
+            by2 = max(by2, y + bh)
             found = True
 
         if not found:
@@ -627,18 +601,17 @@ class ScreenshotExtractorApp:
         bx2 = min(proc_w, int(bx2))
         by2 = min(proc_h, int(by2))
 
-        # 向上追踪深色导管弧顶
-        scan_x1 = bx1 + int((bx2 - bx1) * 0.05)
-        scan_x2 = bx2 - int((bx2 - bx1) * 0.05)
+        scan_x1 = max(0, bx1 + int((bx2 - bx1) * 0.04))
+        scan_x2 = min(proc_w, bx2 - int((bx2 - bx1) * 0.04))
         if scan_x2 <= scan_x1:
             scan_x1, scan_x2 = bx1, bx2
 
         content_y1 = by1
         gap = 0
         max_up = max(0, by1 - int(proc_h * 0.22))
-        dark_pix = (val < 165.0)
+        dark_pix = (val < 170.0)
         for r in range(by1 - 1, max_up - 1, -1):
-            if dark_pix[r, scan_x1:scan_x2].mean() > 0.0015:
+            if dark_pix[r, scan_x1:scan_x2].mean() > 0.001:
                 content_y1 = r
                 gap = 0
             else:
@@ -646,9 +619,8 @@ class ScreenshotExtractorApp:
                 if gap >= 4:
                     break
 
-        # 左右扩展包含浅绿标签
-        v1 = max(0, min(proc_h - 1, content_y1 + int((by2 - content_y1) * 0.05)))
-        v2 = max(v1 + 1, min(proc_h, by2 - int((by2 - content_y1) * 0.05)))
+        v1 = max(0, min(proc_h - 1, content_y1 + int((by2 - content_y1) * 0.06)))
+        v2 = max(v1 + 1, min(proc_h, by2 - int((by2 - content_y1) * 0.06)))
         if v2 <= v1:
             v1, v2 = max(0, content_y1), min(proc_h, by2)
 
@@ -678,7 +650,6 @@ class ScreenshotExtractorApp:
                 if gap >= 4:
                     break
 
-        # 底部只扩展实心彩色/深色底座，遇到灰文字/纯白立即停
         content_y2 = by2
         gap = 0
         max_down = min(proc_h - 1, by2 + int(proc_h * 0.08))
@@ -687,18 +658,18 @@ class ScreenshotExtractorApp:
         if sb_x2 <= sb_x1:
             sb_x1, sb_x2 = scan_x1, scan_x2
 
-        strong_bottom = (sat > 12.0) | (val < 100.0)
-        gray_text = (sat <= 8.0) & (val >= 110.0) & (val <= 220.0)
+        strong_bottom = (sat > 12.0) | (val < 110.0)
+        gray_text = (sat <= 8.0) & (val >= 110.0) & (val <= 225.0)
 
         for r in range(by2 + 1, max_down + 1):
             row_white = pure_white[r, sb_x1:sb_x2].mean()
-            if row_white > 0.80:
+            if row_white > 0.78:
                 break
             row_sb = strong_bottom[r, sb_x1:sb_x2].mean()
             row_gray = gray_text[r, sb_x1:sb_x2].mean()
-            if row_gray > 0.005 and row_sb < 0.01:
+            if row_gray > 0.004 and row_sb < 0.008:
                 break
-            if row_sb > 0.002:
+            if row_sb > 0.0015:
                 content_y2 = r + 1
                 gap = 0
             else:
@@ -706,64 +677,18 @@ class ScreenshotExtractorApp:
                 if gap >= 2:
                     break
 
-        if content_x2 - content_x1 < proc_w * 0.20 or content_y2 - content_y1 < proc_h * 0.15:
+        if content_x2 - content_x1 < proc_w * 0.18 or content_y2 - content_y1 < proc_h * 0.12:
             return None
 
-        # 左右卡片边缘：从内容边界向外找白色内边距结束/阴影开始
-        ym1 = max(0, content_y1 + int((content_y2 - content_y1) * 0.15))
-        ym2 = min(proc_h, content_y2 - int((content_y2 - content_y1) * 0.15))
-        if ym2 <= ym1:
-            ym1, ym2 = content_y1, content_y2
+        cw = content_x2 - content_x1
+        ch = content_y2 - content_y1
+        pad_x = max(6, int(cw * 0.035))
+        pad_y = max(6, int(ch * 0.03))
 
-        col_prof = val[ym1:ym2, :].mean(axis=0)
-
-        max_pad_x = int(proc_w * 0.08)
-        l_prof = col_prof[:content_x1 + 1][::-1]
-        pad_l = cls._white_margin_outward(l_prof, max_pad_x)
-        if pad_l < 2:
-            pad_l = min(max_pad_x, max(6, int(proc_w * 0.025)))
-        card_x1 = max(0, content_x1 - pad_l)
-
-        r_prof = col_prof[content_x2:]
-        pad_r = cls._white_margin_outward(r_prof, max_pad_x)
-        if pad_r < 2:
-            pad_r = min(max_pad_x, max(6, int(proc_w * 0.025)))
-        card_x2 = min(proc_w, content_x2 + pad_r)
-
-        if card_x2 - card_x1 < proc_w * 0.25:
-            return None
-
-        # 上下卡片边缘：用卡片左右内侧窄条带，避开居中淡预览和文章文字
-        cw = card_x2 - card_x1
-        bw_narrow = max(4, int(cw * 0.025))
-        lx1 = min(proc_w - 2, card_x1 + int(cw * 0.015))
-        lx2 = min(proc_w, lx1 + bw_narrow)
-        rx2 = max(2, card_x2 - int(cw * 0.015))
-        rx1 = max(0, rx2 - bw_narrow)
-
-        if lx2 <= lx1 + 1:
-            lx1, lx2 = card_x1, min(proc_w, card_x1 + bw_narrow)
-        if rx2 <= rx1 + 1:
-            rx1, rx2 = max(0, card_x2 - bw_narrow), card_x2
-
-        row_prof = (val[:, lx1:lx2].mean(axis=1) + val[:, rx1:rx2].mean(axis=1)) * 0.5
-
-        max_pad_top = int(proc_h * 0.045)
-        t_prof = row_prof[:content_y1 + 1][::-1]
-        pad_t = cls._white_margin_outward(t_prof, max_pad_top)
-        if pad_t < 2:
-            pad_t = min(max_pad_top, max(4, int(proc_h * 0.02)))
-        card_y1 = max(0, content_y1 - pad_t)
-
-        max_pad_bottom = int(proc_h * 0.04)
-        b_prof = row_prof[content_y2:]
-        pad_b = cls._white_margin_outward(b_prof, max_pad_bottom)
-        if pad_b < 2:
-            pad_b = min(max_pad_bottom, max(4, int(proc_h * 0.018)))
-        card_y2 = min(proc_h, content_y2 + pad_b)
-
-        if card_y2 - card_y1 < proc_h * 0.15:
-            return None
+        card_x1 = max(0, content_x1 - pad_x)
+        card_x2 = min(proc_w, content_x2 + pad_x)
+        card_y1 = max(0, content_y1 - pad_y)
+        card_y2 = min(proc_h, content_y2 + pad_y)
 
         inv = 1.0 / scale
         x1 = int(round(card_x1 * inv))
@@ -776,8 +701,7 @@ class ScreenshotExtractorApp:
         y1 = max(0, min(H - 2, y1))
         y2 = max(y1 + 2, min(H, y2))
 
-        # 内缩 3px 去掉阴影外沿/圆角抗锯齿，避免残留灰背景
-        inset = max(3, int(W * 0.0018))
+        inset = 2
         x1 = min(max(0, x1 + inset), W - 2)
         y1 = min(max(0, y1 + inset), H - 2)
         x2 = max(x1 + 2, min(W, x2 - inset))
@@ -822,7 +746,6 @@ class ScreenshotExtractorApp:
         mask_sat = float(cv2.cvtColor(np.uint8([[mask_bgr]]), cv2.COLOR_BGR2HSV)[0, 0, 1])
         mask_blue = float(mask_bgr[0] - mask_bgr[2])
 
-        # 新版 PC 微信纯白/浅白图片查看器
         if mask_val > 232.0 and mask_sat < 26.0:
             white_card = cls.extract_white_card_full(img)
             if white_card is not None:
@@ -1062,7 +985,7 @@ class ScreenshotExtractorApp:
             h = max(1, min(H - y1, y2 - y1))
             return x1, y1, w, h
 
-        # 旧版灰色遮罩样式：保持 v1.0.12 已验证逻辑
+        # 旧版灰色遮罩样式
         y_band1 = int(proc_h * 0.18)
         y_band2 = int(proc_h * 0.82)
         if y_band2 <= y_band1:
