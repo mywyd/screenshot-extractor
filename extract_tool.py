@@ -551,150 +551,190 @@ class ScreenshotExtractorApp:
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
-        pure_white = (val >= 242.0) & (sat <= 14.0)
+        pure_white = (val >= 244.0) & (sat <= 12.0)
         cy1, cy2 = int(proc_h * 0.15), int(proc_h * 0.85)
         cx1, cx2 = int(proc_w * 0.12), int(proc_w * 0.88)
         if cy2 <= cy1 or cx2 <= cx1:
             return None
 
         white_frac = float(pure_white[cy1:cy2, cx1:cx2].mean())
-        if white_frac < 0.20:
+        if white_frac < 0.26:
             return None
 
-        strong = ((sat > 20.0) & (val < 250.0)) | (val < 130.0)
+        # 恢复已验证有效的彩色插画核心阈值
+        strong = (sat > 28.0) | (val < 155.0)
         strong_u8 = strong.astype(np.uint8) * 255
 
         k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
         s_open = cv2.morphologyEx(strong_u8, cv2.MORPH_OPEN, k_open)
 
-        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(s_open, connectivity=8)
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+        s_close = cv2.morphologyEx(s_open, cv2.MORPH_CLOSE, k_close)
+
+        contours, _ = cv2.findContours(s_close, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         total_area = float(proc_w * proc_h)
+        best = None
+        best_score = -1.0
 
-        bx1, by1 = proc_w, proc_h
-        bx2, by2 = 0, 0
-        found = False
-
-        for i in range(1, num_labels):
-            x, y, bw, bh, area = stats[i]
-            if area < total_area * 0.0008:
+        for cnt in contours:
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            ratio = (bw * bh) / total_area
+            if ratio < 0.03:
                 continue
-            if bw < proc_w * 0.015 and bh < proc_h * 0.015:
-                continue
-
-            if y + bh < proc_h * 0.23:
+            if bw < proc_w * 0.22 or bh < proc_h * 0.15:
                 continue
 
-            if y > proc_h * 0.88 and bh < proc_h * 0.06:
+            cx = (bx + bw / 2.0) / proc_w
+            cy = (by + bh / 2.0) / proc_h
+            center_dist = abs(cx - 0.5) + abs(cy - 0.5)
+
+            sub_sat = sat[by:by + bh, bx:bx + bw]
+            color_ratio = float((sub_sat > 25.0).mean())
+            if color_ratio < 0.03:
                 continue
 
-            bx1 = min(bx1, x)
-            by1 = min(by1, y)
-            bx2 = max(bx2, x + bw)
-            by2 = max(by2, y + bh)
-            found = True
+            score = ratio * (1.0 + color_ratio) - center_dist * 0.5
+            if score > best_score:
+                best_score = score
+                best = (bx, by, bw, bh)
 
-        if not found:
+        if best is None:
             return None
 
-        bx1 = max(0, int(bx1))
-        by1 = max(0, int(by1))
-        bx2 = min(proc_w, int(bx2))
-        by2 = min(proc_h, int(by2))
+        bx, by, bw, bh = best
+        bx1, by1 = int(bx), int(by)
+        bx2, by2 = int(bx + bw), int(by + bh)
 
-        scan_x1 = max(0, bx1 + int((bx2 - bx1) * 0.04))
-        scan_x2 = min(proc_w, bx2 - int((bx2 - bx1) * 0.04))
+        # 顶部找黑色导管用深色；左右用彩色或深色
+        dark_pix = (val < 185.0)
+        content_pix = (sat > 18.0) | (val < 155.0)
+
+        scan_x1 = max(0, bx1 + int(bw * 0.05))
+        scan_x2 = min(proc_w, bx2 - int(bw * 0.05))
         if scan_x2 <= scan_x1:
             scan_x1, scan_x2 = bx1, bx2
 
-        content_y1 = by1
+        top_p = by1
         gap = 0
         max_up = max(0, by1 - int(proc_h * 0.22))
-        dark_pix = (val < 170.0)
         for r in range(by1 - 1, max_up - 1, -1):
-            if dark_pix[r, scan_x1:scan_x2].mean() > 0.001:
-                content_y1 = r
+            if dark_pix[r, scan_x1:scan_x2].mean() > 0.0015:
+                top_p = r
                 gap = 0
             else:
                 gap += 1
                 if gap >= 4:
                     break
 
-        v1 = max(0, min(proc_h - 1, content_y1 + int((by2 - content_y1) * 0.06)))
-        v2 = max(v1 + 1, min(proc_h, by2 - int((by2 - content_y1) * 0.06)))
-        if v2 <= v1:
-            v1, v2 = max(0, content_y1), min(proc_h, by2)
-
-        content_pix = (sat > 12.0) | (val < 238.0)
-
-        content_x1 = bx1
+        # 底部：只认强彩色或深色，严格排除灰色文章文字
+        bottom_p = by2
         gap = 0
-        max_left = max(0, bx1 - int(proc_w * 0.16))
-        for c in range(bx1 - 1, max_left - 1, -1):
-            if content_pix[v1:v2, c].mean() > 0.002:
-                content_x1 = c
-                gap = 0
-            else:
-                gap += 1
-                if gap >= 4:
-                    break
+        max_down = min(proc_h - 1, by2 + int(proc_h * 0.12))
 
-        content_x2 = bx2
-        gap = 0
-        max_right = min(proc_w - 1, bx2 + int(proc_w * 0.16))
-        for c in range(bx2, max_right + 1):
-            if content_pix[v1:v2, c].mean() > 0.002:
-                content_x2 = c + 1
-                gap = 0
-            else:
-                gap += 1
-                if gap >= 4:
-                    break
-
-        content_y2 = by2
-        gap = 0
-        max_down = min(proc_h - 1, by2 + int(proc_h * 0.08))
-        sb_x1 = max(0, content_x1)
-        sb_x2 = min(proc_w, content_x2)
+        sb_x1 = max(0, bx1)
+        sb_x2 = min(proc_w, bx2)
         if sb_x2 <= sb_x1:
             sb_x1, sb_x2 = scan_x1, scan_x2
 
-        strong_bottom = (sat > 12.0) | (val < 110.0)
-        gray_text = (sat <= 8.0) & (val >= 110.0) & (val <= 225.0)
+        strong_bottom_pix = (sat > 15.0) | (val < 115.0)
+        gray_text_pix = (sat <= 8.0) & (val >= 110.0) & (val <= 225.0)
 
         for r in range(by2 + 1, max_down + 1):
             row_white = pure_white[r, sb_x1:sb_x2].mean()
             if row_white > 0.78:
                 break
-            row_sb = strong_bottom[r, sb_x1:sb_x2].mean()
-            row_gray = gray_text[r, sb_x1:sb_x2].mean()
-            if row_gray > 0.004 and row_sb < 0.008:
+
+            row_sb = strong_bottom_pix[r, sb_x1:sb_x2].mean()
+            row_gray = gray_text_pix[r, sb_x1:sb_x2].mean()
+
+            if row_gray > 0.004 and row_sb < 0.01:
                 break
-            if row_sb > 0.0015:
-                content_y2 = r + 1
+
+            if row_sb > 0.002:
+                bottom_p = r + 1
                 gap = 0
             else:
                 gap += 1
                 if gap >= 2:
                     break
 
-        if content_x2 - content_x1 < proc_w * 0.18 or content_y2 - content_y1 < proc_h * 0.12:
+        # 左右找浅绿标签
+        v1 = max(0, min(proc_h - 1, top_p + int((bottom_p - top_p) * 0.05)))
+        v2 = max(v1 + 1, min(proc_h, bottom_p - int((bottom_p - top_p) * 0.05)))
+        if v2 <= v1:
+            v1, v2 = max(0, top_p), min(proc_h, bottom_p)
+
+        left_p = bx1
+        gap = 0
+        max_left = max(0, bx1 - int(proc_w * 0.20))
+        for c in range(bx1 - 1, max_left - 1, -1):
+            if content_pix[v1:v2, c].mean() > 0.002:
+                left_p = c
+                gap = 0
+            else:
+                gap += 1
+                if gap >= 5:
+                    break
+
+        right_p = bx2
+        gap = 0
+        max_right = min(proc_w - 1, bx2 + int(proc_w * 0.20))
+        for c in range(bx2, max_right + 1):
+            if content_pix[v1:v2, c].mean() > 0.002:
+                right_p = c + 1
+                gap = 0
+            else:
+                gap += 1
+                if gap >= 5:
+                    break
+
+        # 只补少量严格纯白边距，绝不带入灰底/文章文字
+        pad_x_max = int(proc_w * 0.015)
+        pad_y_max_top = int(proc_h * 0.015)
+        pad_y_max_bottom = int(proc_h * 0.006)
+        pure_white_strict = (val >= 244.0) & (sat <= 8.0)
+
+        add_l = 0
+        for c in range(left_p - 1, max(-1, left_p - 1 - pad_x_max), -1):
+            if c >= 0 and pure_white_strict[v1:v2, c].mean() > 0.92:
+                add_l += 1
+            else:
+                break
+
+        add_r = 0
+        for c in range(right_p, min(proc_w, right_p + pad_x_max)):
+            if pure_white_strict[v1:v2, c].mean() > 0.92:
+                add_r += 1
+            else:
+                break
+
+        add_t = 0
+        for r in range(top_p - 1, max(-1, top_p - 1 - pad_y_max_top), -1):
+            if r >= 0 and pure_white_strict[r, scan_x1:scan_x2].mean() > 0.92:
+                add_t += 1
+            else:
+                break
+
+        add_b = 0
+        for r in range(bottom_p, min(proc_h, bottom_p + pad_y_max_bottom)):
+            if pure_white_strict[r, sb_x1:sb_x2].mean() > 0.95:
+                add_b += 1
+            else:
+                break
+
+        left_p = max(0, left_p - add_l)
+        right_p = min(proc_w, right_p + add_r)
+        top_p = max(0, top_p - add_t)
+        bottom_p = min(proc_h, bottom_p + add_b)
+
+        if right_p - left_p < proc_w * 0.20 or bottom_p - top_p < proc_h * 0.15:
             return None
 
-        cw = content_x2 - content_x1
-        ch = content_y2 - content_y1
-        pad_x = max(6, int(cw * 0.035))
-        pad_y = max(6, int(ch * 0.03))
-
-        card_x1 = max(0, content_x1 - pad_x)
-        card_x2 = min(proc_w, content_x2 + pad_x)
-        card_y1 = max(0, content_y1 - pad_y)
-        card_y2 = min(proc_h, content_y2 + pad_y)
-
         inv = 1.0 / scale
-        x1 = int(round(card_x1 * inv))
-        x2 = int(round(card_x2 * inv))
-        y1 = int(round(card_y1 * inv))
-        y2 = int(round(card_y2 * inv))
+        x1 = int(round(left_p * inv))
+        x2 = int(round(right_p * inv))
+        y1 = int(round(top_p * inv))
+        y2 = int(round(bottom_p * inv))
 
         x1 = max(0, min(W - 2, x1))
         x2 = max(x1 + 2, min(W, x2))
