@@ -540,6 +540,43 @@ class ScreenshotExtractorApp:
         return max(runs, key=lambda r: r[1] - r[0])
 
     @classmethod
+    def _plateau_edge(cls, prof, max_len, default_pad):
+        """
+        从内容边界向外，沿着白边距走，遇到亮度相对平台下降时停止，即卡片阴影内边缘。
+        """
+        n = len(prof)
+        if n == 0 or max_len <= 0:
+            return default_pad
+
+        limit = min(n, max_len)
+        p = prof[:limit].astype(np.float32)
+        if p.size >= 5:
+            k = np.ones(5, dtype=np.float32) / 5.0
+            p = np.convolve(p, k, mode="same")
+
+        # 估算白色内边距亮度平台：取前 20 像素的较高分位
+        head = p[:min(p.size, 20)]
+        plateau = float(np.percentile(head, 85))
+
+        entered_idx = None
+        for i in range(0, p.size):
+            if p[i] >= plateau - 4.0:
+                entered_idx = i
+                break
+
+        if entered_idx is None:
+            return min(default_pad, limit - 1)
+
+        # 在白色平台内继续向外，出现下降即为卡片圆角阴影内边缘
+        for j in range(entered_idx, p.size):
+            if p[j] < plateau - 2.0:
+                return max(0, j - 1)
+            if j + 2 < p.size and p[j + 2] < plateau - 1.8 and p[j + 1] < plateau - 1.5:
+                return max(0, j)
+
+        return min(entered_idx + default_pad, limit - 1)
+
+    @classmethod
     def extract_white_card_full(cls, img):
         H, W = img.shape[:2]
         proc_w = 640
@@ -551,7 +588,7 @@ class ScreenshotExtractorApp:
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
-        pure_white = (val >= 242.0) & (sat <= 12.0)
+        pure_white = (val >= 244.0) & (sat <= 12.0)
         cy1, cy2 = int(proc_h * 0.15), int(proc_h * 0.85)
         cx1, cx2 = int(proc_w * 0.12), int(proc_w * 0.88)
         if cy2 <= cy1 or cx2 <= cx1:
@@ -561,14 +598,14 @@ class ScreenshotExtractorApp:
         if white_frac < 0.26:
             return None
 
-        # 放宽主体阈值并用大闭运算把机器、导管、左右肺连成整体
+        # 净主体轮廓：保留黑色导管/彩色插画/浅绿标签，开运算去细灰文字，小闭运算不桥接外部
         strong = (sat > 18.0) | (val < 175.0)
         strong_u8 = strong.astype(np.uint8) * 255
 
-        k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
         s_open = cv2.morphologyEx(strong_u8, cv2.MORPH_OPEN, k_open)
 
-        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
         s_close = cv2.morphologyEx(s_open, cv2.MORPH_CLOSE, k_close)
 
         contours, _ = cv2.findContours(s_close, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -581,7 +618,7 @@ class ScreenshotExtractorApp:
             ratio = (bw * bh) / total_area
             if ratio < 0.03:
                 continue
-            if bw < proc_w * 0.22 or bh < proc_h * 0.15:
+            if bw < proc_w * 0.20 or bh < proc_h * 0.15:
                 continue
 
             cx = (bx + bw / 2.0) / proc_w
@@ -593,7 +630,7 @@ class ScreenshotExtractorApp:
             if color_ratio < 0.03:
                 continue
 
-            score = ratio * 2.0 + color_ratio * 0.5 - center_dist * 0.3
+            score = ratio * 2.0 + color_ratio * 0.5 - center_dist * 0.35
             if score > best_score:
                 best_score = score
                 best = (bx, by, bw, bh)
@@ -602,21 +639,27 @@ class ScreenshotExtractorApp:
             return None
 
         bx, by, bw, bh = best
-        bx1, by1 = int(bx), int(by)
-        bx2, by2 = int(bx + bw), int(by + bh)
+        bx1, by1, bx2, by2 = int(bx), int(by), int(bx + bw), int(by + bh)
 
-        # 顶部找黑色导管：使用较宽松深色阈值
+        # 内部纯白参考
+        sub_val = val[by1:by2, bx1:bx2]
+        white_vals = sub_val[sub_val >= 238.0]
+        ref_white = float(np.median(white_vals)) if white_vals.size > 50 else 250.0
+        ref_white = max(ref_white, 244.0)
+
+        # 精修内容包围盒：顶部找深色导管，底部找彩色/深色底座，左右找浅绿标签
         dark_pix = (val < 190.0)
-        content_pix = (sat > 12.0) | (val < 175.0)
+        content_pix = (sat > 12.0) | (val < ref_white - 10.0)
 
         scan_x1 = max(0, bx1 + int(bw * 0.05))
         scan_x2 = min(proc_w, bx2 - int(bw * 0.05))
         if scan_x2 <= scan_x1:
             scan_x1, scan_x2 = bx1, bx2
 
+        # 向上
         top_p = by1
         gap = 0
-        max_up = max(0, by1 - int(proc_h * 0.25))
+        max_up = max(0, by1 - int(proc_h * 0.18))
         for r in range(by1 - 1, max_up - 1, -1):
             if dark_pix[r, scan_x1:scan_x2].mean() > 0.0015:
                 top_p = r
@@ -626,30 +669,26 @@ class ScreenshotExtractorApp:
                 if gap >= 4:
                     break
 
-        # 底部找机器/肺底：严格拒绝灰色文章文字
+        # 向下
         bottom_p = by2
         gap = 0
-        max_down = min(proc_h - 1, by2 + int(proc_h * 0.08))
-
+        max_down = min(proc_h - 1, by2 + int(proc_h * 0.10))
         sb_x1 = max(0, bx1)
         sb_x2 = min(proc_w, bx2)
         if sb_x2 <= sb_x1:
             sb_x1, sb_x2 = scan_x1, scan_x2
 
-        strong_bottom_pix = (sat > 12.0) | (val < 115.0)
-        gray_text_pix = (sat <= 8.0) & (val >= 105.0) & (val <= 210.0)
+        strong_bottom_pix = (sat > 12.0) | (val < 120.0)
+        gray_text_pix = (sat <= 8.0) & (val >= 120.0) & (val <= 220.0)
 
         for r in range(by2 + 1, max_down + 1):
             row_white = pure_white[r, sb_x1:sb_x2].mean()
-            if row_white > 0.75:
+            if row_white > 0.78:
                 break
-
             row_sb = strong_bottom_pix[r, sb_x1:sb_x2].mean()
             row_gray = gray_text_pix[r, sb_x1:sb_x2].mean()
-
             if row_gray > 0.008 and row_sb < 0.02:
                 break
-
             if row_sb > 0.02:
                 bottom_p = r + 1
                 gap = 0
@@ -658,7 +697,7 @@ class ScreenshotExtractorApp:
                 if gap >= 2:
                     break
 
-        # 左右找浅绿标签
+        # 左右
         v1 = max(0, min(proc_h - 1, top_p + int((bottom_p - top_p) * 0.05)))
         v2 = max(v1 + 1, min(proc_h, bottom_p - int((bottom_p - top_p) * 0.05)))
         if v2 <= v1:
@@ -666,57 +705,69 @@ class ScreenshotExtractorApp:
 
         left_p = bx1
         gap = 0
-        max_left = max(0, bx1 - int(proc_w * 0.18))
+        max_left = max(0, bx1 - int(proc_w * 0.16))
         for c in range(bx1 - 1, max_left - 1, -1):
             if content_pix[v1:v2, c].mean() > 0.002:
                 left_p = c
                 gap = 0
             else:
                 gap += 1
-                if gap >= 5:
+                if gap >= 4:
                     break
 
         right_p = bx2
         gap = 0
-        max_right = min(proc_w - 1, bx2 + int(proc_w * 0.18))
+        max_right = min(proc_w - 1, bx2 + int(proc_w * 0.16))
         for c in range(bx2, max_right + 1):
             if content_pix[v1:v2, c].mean() > 0.002:
                 right_p = c + 1
                 gap = 0
             else:
                 gap += 1
-                if gap >= 5:
+                if gap >= 4:
                     break
 
-        # 仅左右上补少量纯白边距，底部不补白，避免文字
-        pad_x_max = int(proc_w * 0.015)
-        pad_y_max_top = int(proc_h * 0.015)
-        pure_white_strict = (val >= 244.0) & (sat <= 8.0)
+        # 用白色平台→阴影下降定位卡片真实内边缘
+        max_pad_x = int(proc_w * 0.08)
+        max_pad_y = int(proc_h * 0.08)
 
-        add_l = 0
-        for c in range(left_p - 1, max(-1, left_p - 1 - pad_x_max), -1):
-            if c >= 0 and pure_white_strict[v1:v2, c].mean() > 0.92:
-                add_l += 1
-            else:
-                break
+        prof_l = val[ym1:ym2, :][:, :left_p + 1] if False else None
+        ym1 = max(0, top_p + int((bottom_p - top_p) * 0.25))
+        ym2 = min(proc_h, bottom_p - int((bottom_p - top_p) * 0.25))
+        if ym2 <= ym1:
+            ym1, ym2 = max(0, top_p), min(proc_h, bottom_p)
 
-        add_r = 0
-        for c in range(right_p, min(proc_w, right_p + pad_x_max)):
-            if pure_white_strict[v1:v2, c].mean() > 0.92:
-                add_r += 1
-            else:
-                break
+        row_prof_l = val[ym1:ym2, :].mean(axis=0)
+        row_prof_r = val[ym1:ym2, :].mean(axis=0)
 
-        add_t = 0
-        for r in range(top_p - 1, max(-1, top_p - 1 - pad_y_max_top), -1):
-            if r >= 0 and pure_white_strict[r, scan_x1:scan_x2].mean() > 0.92:
-                add_t += 1
-            else:
-                break
+        # 左：从 left_p 向左
+        l_arr = row_prof_l[:left_p + 1][::-1]
+        l_pad = cls._plateau_edge(l_arr, max_pad_x, int((right_p - left_p) * 0.045))
+        left_p = max(0, left_p - l_pad)
 
-        left_p = max(0, left_p - add_l)
-        right_p = min(proc_w, right_p + add_r)
-        top_p = max(0, top_p - add_t)
+        # 右：从 right_p 向右
+        r_arr = row_prof_r[right_p:]
+        r_pad = cls._plateau_edge(r_arr, max_pad_x, int((right_p - left_p) * 0.045))
+        right_p = min(proc_w, right_p + r_pad)
+
+        # 顶/底：在左右内缩范围内用列平均
+        in_x1 = max(0, min(left_p, right_p - 1))
+        in_x2 = max(in_x1 + 1, min(proc_w, right_p))
+        if right_p - left_p > 20:
+            margin_x = int((right_p - left_p) * 0.08)
+            in_x1 = left_p + margin_x
+            in_x2 = right_p - margin_x
+            if in_x2 <= in_x1:
+                in_x1, in_x2 = left_p, right_p
+
+        col_prof_t = val[:, in_x1:in_x2].mean(axis=1)
+        t_arr = col_prof_t[:top_p + 1][::-1]
+        t_pad = cls._plateau_edge(t_arr, max_pad_y, int((bottom_p - top_p) * 0.045))
+        top_p = max(0, top_p - t_pad)
+
+        b_arr = col_prof_t[bottom_p:]
+        b_pad = cls._plateau_edge(b_arr, max_pad_y, int((bottom_p - top_p) * 0.045))
+        bottom_p = min(proc_h, bottom_p + b_pad)
 
         if right_p - left_p < proc_w * 0.20 or bottom_p - top_p < proc_h * 0.15:
             return None
@@ -732,7 +783,7 @@ class ScreenshotExtractorApp:
         y1 = max(0, min(H - 2, y1))
         y2 = max(y1 + 2, min(H, y2))
 
-        # 内缩 2px 去掉底部边缘残影
+        # 内缩 2px 去掉圆角/阴影抗锯齿，保证不残留背景灰边
         inset = 2
         x1 = min(max(0, x1 + inset), W - 2)
         y1 = min(max(0, y1 + inset), H - 2)
