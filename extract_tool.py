@@ -561,14 +561,14 @@ class ScreenshotExtractorApp:
         if white_frac < 0.26:
             return None
 
-        # 核心轮廓：排除灰色文章文字（低饱和且亮度 >105）
-        strong = (sat > 12.0) | (val < 90.0)
+        # 放宽主体阈值并用大闭运算把机器、导管、左右肺连成整体
+        strong = (sat > 18.0) | (val < 175.0)
         strong_u8 = strong.astype(np.uint8) * 255
 
         k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
         s_open = cv2.morphologyEx(strong_u8, cv2.MORPH_OPEN, k_open)
 
-        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))
         s_close = cv2.morphologyEx(s_open, cv2.MORPH_CLOSE, k_close)
 
         contours, _ = cv2.findContours(s_close, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -593,7 +593,7 @@ class ScreenshotExtractorApp:
             if color_ratio < 0.03:
                 continue
 
-            score = ratio * (1.0 + color_ratio) - center_dist * 0.5
+            score = ratio * 2.0 + color_ratio * 0.5 - center_dist * 0.3
             if score > best_score:
                 best_score = score
                 best = (bx, by, bw, bh)
@@ -605,9 +605,9 @@ class ScreenshotExtractorApp:
         bx1, by1 = int(bx), int(by)
         bx2, by2 = int(bx + bw), int(by + bh)
 
-        # 顶部找黑色导管
-        dark_pix = (val < 110.0)
-        content_pix = (sat > 12.0) | (val < 120.0)
+        # 顶部找黑色导管：使用较宽松深色阈值
+        dark_pix = (val < 190.0)
+        content_pix = (sat > 12.0) | (val < 175.0)
 
         scan_x1 = max(0, bx1 + int(bw * 0.05))
         scan_x2 = min(proc_w, bx2 - int(bw * 0.05))
@@ -616,7 +616,7 @@ class ScreenshotExtractorApp:
 
         top_p = by1
         gap = 0
-        max_up = max(0, by1 - int(proc_h * 0.22))
+        max_up = max(0, by1 - int(proc_h * 0.25))
         for r in range(by1 - 1, max_up - 1, -1):
             if dark_pix[r, scan_x1:scan_x2].mean() > 0.0015:
                 top_p = r
@@ -626,7 +626,7 @@ class ScreenshotExtractorApp:
                 if gap >= 4:
                     break
 
-        # 底部找机器/肺底：只认实心彩色或深色，拒绝灰色稀疏文字行
+        # 底部找机器/肺底：严格拒绝灰色文章文字
         bottom_p = by2
         gap = 0
         max_down = min(proc_h - 1, by2 + int(proc_h * 0.08))
@@ -636,7 +636,7 @@ class ScreenshotExtractorApp:
         if sb_x2 <= sb_x1:
             sb_x1, sb_x2 = scan_x1, scan_x2
 
-        strong_bottom_pix = (sat > 10.0) | (val < 105.0)
+        strong_bottom_pix = (sat > 12.0) | (val < 115.0)
         gray_text_pix = (sat <= 8.0) & (val >= 105.0) & (val <= 210.0)
 
         for r in range(by2 + 1, max_down + 1):
@@ -650,7 +650,7 @@ class ScreenshotExtractorApp:
             if row_gray > 0.008 and row_sb < 0.02:
                 break
 
-            if row_sb > 0.025:
+            if row_sb > 0.02:
                 bottom_p = r + 1
                 gap = 0
             else:
@@ -688,10 +688,9 @@ class ScreenshotExtractorApp:
                 if gap >= 5:
                     break
 
-        # 纯白边距补齐：左右上最多 1.5%，下最多 0.8%，绝不碰灰色文字
+        # 仅左右上补少量纯白边距，底部不补白，避免文字
         pad_x_max = int(proc_w * 0.015)
         pad_y_max_top = int(proc_h * 0.015)
-        pad_y_max_bottom = int(proc_h * 0.008)
         pure_white_strict = (val >= 244.0) & (sat <= 8.0)
 
         add_l = 0
@@ -715,17 +714,9 @@ class ScreenshotExtractorApp:
             else:
                 break
 
-        add_b = 0
-        for r in range(bottom_p, min(proc_h, bottom_p + pad_y_max_bottom)):
-            if pure_white_strict[r, sb_x1:sb_x2].mean() > 0.95:
-                add_b += 1
-            else:
-                break
-
         left_p = max(0, left_p - add_l)
         right_p = min(proc_w, right_p + add_r)
         top_p = max(0, top_p - add_t)
-        bottom_p = min(proc_h, bottom_p + add_b)
 
         if right_p - left_p < proc_w * 0.20 or bottom_p - top_p < proc_h * 0.15:
             return None
@@ -740,6 +731,13 @@ class ScreenshotExtractorApp:
         x2 = max(x1 + 2, min(W, x2))
         y1 = max(0, min(H - 2, y1))
         y2 = max(y1 + 2, min(H, y2))
+
+        # 内缩 2px 去掉底部边缘残影
+        inset = 2
+        x1 = min(max(0, x1 + inset), W - 2)
+        y1 = min(max(0, y1 + inset), H - 2)
+        x2 = max(x1 + 2, min(W, x2 - inset))
+        y2 = max(y1 + 2, min(H, y2 - inset))
 
         w = max(1, min(W - x1, x2 - x1))
         h = max(1, min(H - y1, y2 - y1))
