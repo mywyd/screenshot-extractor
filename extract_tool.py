@@ -29,7 +29,6 @@ try:
 except Exception:
     HAS_SOUND = False
 
-
 FORMAT_OPTIONS = [
     "WebP (推荐·体积小画质高)",
     "JPG (高质量兼容)",
@@ -76,7 +75,6 @@ class ScreenshotExtractorApp:
         self.setup_ui()
         self.setup_dnd()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-
         self.root.after(100, self.poll_queue)
         self.start_clipboard_watcher()
 
@@ -131,35 +129,24 @@ class ScreenshotExtractorApp:
 
         row1 = ttk.Frame(top)
         row1.pack(fill=tk.X, pady=(0, 6))
-
         ttk.Button(row1, text="选择图片", command=self.select_images).pack(side=tk.LEFT, padx=3)
         ttk.Button(row1, text="选择文件夹", command=self.select_folder).pack(side=tk.LEFT, padx=3)
         ttk.Button(row1, text="选择输出目录", command=self.select_output).pack(side=tk.LEFT, padx=3)
         ttk.Button(row1, text="处理剪贴板 (Ctrl+V)", command=self.process_clipboard_now).pack(side=tk.LEFT, padx=3)
-
         self.btn_run = ttk.Button(row1, text="开始批量提取", command=self.start_process)
         self.btn_run.pack(side=tk.LEFT, padx=10)
-
         ttk.Button(row1, text="关于", command=self.show_about).pack(side=tk.LEFT, padx=3)
 
         row2 = ttk.Frame(top)
         row2.pack(fill=tk.X, pady=(0, 6))
-
         ttk.Label(row2, text="输出目录:").pack(side=tk.LEFT, padx=(0, 4))
         ttk.Entry(row2, textvariable=self.output_dir, width=44).pack(side=tk.LEFT, padx=2)
         ttk.Label(row2, text="（自动记住；留空则按默认位置保存）", foreground="#666").pack(side=tk.LEFT, padx=6)
 
         row3 = ttk.Frame(top)
         row3.pack(fill=tk.X)
-
         ttk.Label(row3, text="输出格式:").pack(side=tk.LEFT, padx=(0, 4))
-        fmt_box = ttk.Combobox(
-            row3,
-            textvariable=self.format_var,
-            values=FORMAT_OPTIONS,
-            state="readonly",
-            width=26
-        )
+        fmt_box = ttk.Combobox(row3, textvariable=self.format_var, values=FORMAT_OPTIONS, state="readonly", width=26)
         fmt_box.pack(side=tk.LEFT, padx=(0, 14))
         fmt_box.bind("<<ComboboxSelected>>", lambda e: self.save_config())
 
@@ -295,7 +282,6 @@ class ScreenshotExtractorApp:
                     continue
 
                 time.sleep(0.16)
-
                 try:
                     clip = ImageGrab.grabclipboard()
                 except Exception:
@@ -303,7 +289,6 @@ class ScreenshotExtractorApp:
                     continue
 
                 self.last_clip_seq = seq
-
                 if not isinstance(clip, Image.Image):
                     continue
                 if clip.width < 160 or clip.height < 120:
@@ -311,7 +296,6 @@ class ScreenshotExtractorApp:
 
                 while self.is_running:
                     time.sleep(0.06)
-
                 self.handle_clipboard_image(clip, is_auto=True)
             except Exception:
                 time.sleep(0.4)
@@ -352,11 +336,7 @@ class ScreenshotExtractorApp:
         if self.is_running:
             return
         self.is_running = True
-        threading.Thread(
-            target=self._process_clipboard_worker,
-            args=(pil_img, is_auto),
-            daemon=True
-        ).start()
+        threading.Thread(target=self._process_clipboard_worker, args=(pil_img, is_auto), daemon=True).start()
 
     def _process_clipboard_worker(self, pil_img, is_auto=False):
         try:
@@ -435,9 +415,7 @@ class ScreenshotExtractorApp:
         self.log(f"已清空 {count} 个待处理文件")
 
     def select_images(self):
-        files = filedialog.askopenfilenames(
-            filetypes=[("Images", "*.png *.jpg *.jpeg *.bmp *.webp")]
-        )
+        files = filedialog.askopenfilenames(filetypes=[("Images", "*.png *.jpg *.jpeg *.bmp *.webp")])
         for f in files:
             self.add_file(f)
 
@@ -528,15 +506,12 @@ class ScreenshotExtractorApp:
                 runs.append((s, i))
             else:
                 i += 1
-
         if not runs:
             return 0, 0
-
         if anchor is not None:
             candidates = [r for r in runs if r[0] <= anchor < r[1]]
             if candidates:
                 return max(candidates, key=lambda r: r[1] - r[0])
-
         return max(runs, key=lambda r: r[1] - r[0])
 
     @classmethod
@@ -563,7 +538,7 @@ class ScreenshotExtractorApp:
         if cy2 <= cy1 or cx2 <= cx1:
             return None
 
-        # 关键：只有白底插画卡片内部才有大量低梯度平坦纯白；满幅照片不满足，直接回退照片分支
+        # 只有白底插画卡片内部才有大量低梯度平坦纯白；满幅照片不满足
         flat_white = (val >= 246.0) & (sat <= 8.0) & (grad_s <= 8.0)
         if float(flat_white[cy1:cy2, cx1:cx2].mean()) < 0.18:
             return None
@@ -574,15 +549,10 @@ class ScreenshotExtractorApp:
 
         strong = (sat > 22.0) | (val < 100.0)
         strong_u8 = strong.astype(np.uint8) * 255
-        s_open = cv2.morphologyEx(
-            strong_u8, cv2.MORPH_OPEN,
-            cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-        )
-        s_close = cv2.morphologyEx(
-            s_open, cv2.MORPH_CLOSE,
-            cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
-        )
+        s_open = cv2.morphologyEx(strong_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+        s_close = cv2.morphologyEx(s_open, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
         contours, _ = cv2.findContours(s_close, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
         total_area = float(proc_w * proc_h)
         best, best_score = None, -1.0
         for cnt in contours:
@@ -611,8 +581,7 @@ class ScreenshotExtractorApp:
         if scan_x2 <= scan_x1:
             scan_x1, scan_x2 = bx1, bx2
 
-        top_p = by1
-        gap = 0
+        top_p, gap = by1, 0
         max_up = max(0, by1 - int(proc_h * 0.22))
         for r in range(by1 - 1, max_up - 1, -1):
             if pure_white[r, scan_x1:scan_x2].mean() > 0.78:
@@ -621,15 +590,13 @@ class ScreenshotExtractorApp:
                     break
                 continue
             if dark_pix[r, scan_x1:scan_x2].mean() > 0.0015:
-                top_p = r
-                gap = 0
+                top_p, gap = r, 0
             else:
                 gap += 1
                 if gap >= 3:
                     break
 
-        bottom_p = by2
-        gap = 0
+        bottom_p, gap = by2, 0
         max_down = min(proc_h - 1, by2 + int(proc_h * 0.12))
         sb_x1, sb_x2 = max(0, bx1), min(proc_w, bx2)
         if sb_x2 <= sb_x1:
@@ -645,8 +612,7 @@ class ScreenshotExtractorApp:
             if row_gray > 0.004 and row_sb < 0.01:
                 break
             if row_sb > 0.002:
-                bottom_p = r + 1
-                gap = 0
+                bottom_p, gap = r + 1, 0
             else:
                 gap += 1
                 if gap >= 2:
@@ -778,9 +744,8 @@ class ScreenshotExtractorApp:
         mask_sat = float(cv2.cvtColor(np.uint8([[mask_bgr]]), cv2.COLOR_BGR2HSV)[0, 0, 1])
         mask_blue = float(mask_bgr[0] - mask_bgr[2])
 
-        # 新版白底图片查看器
+        # 新版纯白/浅白图片查看器
         if mask_val > 232.0 and mask_sat < 26.0:
-            # 1) 白底插画卡片（肺图等）
             white_card = cls.extract_white_card_full(img)
             if white_card is not None:
                 return white_card
@@ -790,9 +755,8 @@ class ScreenshotExtractorApp:
             B, R = small_f[:, :, 0], small_f[:, :, 2]
 
             canvas_pix = (
-                (diff_bg < 18.0) & (sat <= 14.0) & (grad <= 12.0)
-            ) | (
-                (val >= 238.0) & (sat <= 14.0) & (grad <= 12.0)
+                ((diff_bg < 18.0) & (sat <= 14.0) & (grad <= 12.0)) |
+                ((val >= 238.0) & (sat <= 14.0) & (grad <= 12.0))
             )
             fg_photo = (~canvas_pix).astype(np.float32)
 
@@ -809,7 +773,6 @@ class ScreenshotExtractorApp:
             is_true_doc = (center_color < 0.025) and (center_canvas > 0.55) and (center_dark < 0.12)
 
             if is_true_doc:
-                # 白底文档：保留整页白纸，裁底部工具栏
                 k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
                 text_u8 = cv2.morphologyEx(fg_photo.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_open)
                 idxs_y = np.where(text_u8.sum(axis=1) > 255 * 2)[0]
@@ -825,7 +788,6 @@ class ScreenshotExtractorApp:
                     x_left_p, x_right_p = int(proc_w * 0.08), int(proc_w * 0.92)
                     y_top_p, y_bottom_p = cy1, cy2
             else:
-                # 2) 满幅照片（新版白底查看器）：左右用中段宽跨度，上下用外侧条带白画布
                 my1, my2 = int(proc_h * 0.30), int(proc_h * 0.68)
                 if my2 <= my1:
                     my1, my2 = int(proc_h * 0.22), int(proc_h * 0.75)
@@ -846,7 +808,6 @@ class ScreenshotExtractorApp:
                 x_left_p = max(0, min(proc_w - 1, int(x_left_p)))
                 x_right_p = max(x_left_p + 2, min(proc_w, int(x_right_p)))
 
-                # 左右精修限制在 ±5px，避免推到内部白箱/白标签上
                 for side in ("left", "right"):
                     if side == "left":
                         ss1, ss2 = max(0, x_left_p - 5), min(proc_w, x_left_p + 6)
@@ -868,26 +829,20 @@ class ScreenshotExtractorApp:
                 ss4 = max(ss3 + 2, x_right_p - max(2, int(span_w * 0.015)))
                 ss2, ss3 = min(ss2, x_right_p), max(ss3, x_left_p)
 
-                in_x1 = x_left_p + int(span_w * 0.12)
-                in_x2 = x_right_p - int(span_w * 0.12)
-                if in_x2 <= in_x1:
-                    in_x1, in_x2 = x_left_p, x_right_p
-
-                # 外侧条带同时为画布白；核心区无强内容
                 left_canvas = canvas_pix[:, ss1:ss2].mean(axis=1)
                 right_canvas = canvas_pix[:, ss3:ss4].mean(axis=1)
                 both_canvas = (left_canvas > 0.55) & (right_canvas > 0.55)
 
-                core_color = (sat[:, in_x1:in_x2] > 22.0).mean(axis=1)
-                core_dark = (val[:, in_x1:in_x2] < 135.0).mean(axis=1)
-                core_grad = (grad[:, in_x1:in_x2] > 18.0).mean(axis=1)
-                core_busy = (core_color > 0.035) | (core_dark > 0.035) | (core_grad > 0.045)
-
-                is_ui_row = both_canvas & (~core_busy)
+                # 关键：淡化预览虽然淡，但内部仍有内容；不能要求 ~core_busy。
+                # 只要主图左右外侧条带同时是白画布，就判定为 UI/淡化预览行。
+                is_ui_row = both_canvas
 
                 ay1, ay2 = int(proc_h * 0.28), int(proc_h * 0.72)
                 if ay2 <= ay1:
                     ay1, ay2 = 0, proc_h
+                core_color = (sat[:, x_left_p:x_right_p] > 22.0).mean(axis=1)
+                core_dark = (val[:, x_left_p:x_right_p] < 135.0).mean(axis=1)
+                core_grad = (grad[:, x_left_p:x_right_p] > 18.0).mean(axis=1)
                 photo_score = core_color * 2.0 + core_dark * 2.0 + core_grad * 2.0 + (1.0 - 0.5 * (left_canvas + right_canvas))
                 anchor = ay1 + int(np.argmax(photo_score[ay1:ay2]))
 
@@ -983,7 +938,7 @@ class ScreenshotExtractorApp:
 
             return x1, y1, max(1, min(W - x1, x2 - x1)), max(1, min(H - y1, y2 - y1))
 
-        # 旧版灰色遮罩样式（完全保留原逻辑）
+        # 旧版灰色遮罩样式（保持原有逻辑）
         y_band1, y_band2 = int(proc_h * 0.18), int(proc_h * 0.82)
         if y_band2 <= y_band1:
             y_band1, y_band2 = int(proc_h * 0.10), int(proc_h * 0.90)
@@ -1202,14 +1157,7 @@ class ScreenshotExtractorApp:
         if fmt_label == "PNG (无损)":
             pil_img.save(out_path, format="PNG", optimize=True, compress_level=9)
         elif fmt_label == "JPG (高质量兼容)":
-            pil_img.save(
-                out_path,
-                format="JPEG",
-                quality=quality,
-                optimize=True,
-                progressive=True,
-                subsampling=0
-            )
+            pil_img.save(out_path, format="JPEG", quality=quality, optimize=True, progressive=True, subsampling=0)
         else:
             try:
                 pil_img.save(out_path, format="WEBP", quality=quality, method=6)
@@ -1226,7 +1174,6 @@ class ScreenshotExtractorApp:
         if not self.input_files:
             messagebox.showwarning("提示", "请先添加图片或拖入文件夹")
             return
-
         self.save_config()
         self.is_running = True
         self.btn_run.configure(state=tk.DISABLED)
@@ -1243,7 +1190,6 @@ class ScreenshotExtractorApp:
         quality = self.get_quality()
 
         success = 0
-
         for idx, path in enumerate(files, 1):
             try:
                 img = self.imread_unicode(path)
@@ -1265,12 +1211,9 @@ class ScreenshotExtractorApp:
 
                 size_kb = os.path.getsize(out_path) / 1024.0
                 success += 1
-                self.msg_queue.put(
-                    ("log", f"[{idx}/{total}] 成功: {os.path.basename(path)} -> {w}x{h} | {ext.upper()} | {size_kb:.1f} KB")
-                )
+                self.msg_queue.put(("log", f"[{idx}/{total}] 成功: {os.path.basename(path)} -> {w}x{h} | {ext.upper()} | {size_kb:.1f} KB"))
                 self.msg_queue.put(("progress", total, idx))
                 self.msg_queue.put(("preview", pil))
-
             except Exception as e:
                 self.msg_queue.put(("log", f"[错误] {os.path.basename(path)}: {e}"))
 
