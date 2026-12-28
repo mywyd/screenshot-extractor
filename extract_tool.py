@@ -539,9 +539,9 @@ class ScreenshotExtractorApp:
             return None
 
         flat_white = (val >= 246.0) & (sat <= 8.0) & (grad_s <= 8.0)
-        if float(flat_white[cy1:cy2, cx1:cx2].mean()) < 0.18:
+        if float(flat_white[cy1:cy2, cx1:cx2].mean()) < 0.32:
             return None
-        if float(pure_white[cy1:cy2, cx1:cx2].mean()) < 0.26:
+        if float(pure_white[cy1:cy2, cx1:cx2].mean()) < 0.38:
             return None
         if float((sat[cy1:cy2, cx1:cx2] > 22.0).mean()) < 0.02:
             return None
@@ -787,18 +787,48 @@ class ScreenshotExtractorApp:
                     x_left_p, x_right_p = int(proc_w * 0.08), int(proc_w * 0.92)
                     y_top_p, y_bottom_p = cy1, cy2
             else:
-                my1, my2 = int(proc_h * 0.30), int(proc_h * 0.68)
+                my1, my2 = int(proc_h * 0.25), int(proc_h * 0.75)
                 if my2 <= my1:
-                    my1, my2 = int(proc_h * 0.22), int(proc_h * 0.75)
+                    my1, my2 = 0, proc_h
 
-                col_fg = fg_photo[my1:my2, :].mean(axis=0)
-                col_s = np.convolve(col_fg, np.ones(5, dtype=np.float32) / 5.0, mode="same")
-                col_mask = col_s > 0.25
-                x_left_p, x_right_p = cls.longest_true_run(col_mask, bridge_gap=6, anchor=proc_w // 2)
+                col_canvas = canvas_pix[my1:my2, :].mean(axis=0)
+                k5 = np.ones(5, dtype=np.float32) / 5.0
+                col_canvas_s = np.convolve(col_canvas, k5, mode="same")
+
+                cxm = proc_w // 2
+                x_left_p = 0
+                run = 0
+                found_left = False
+                for c in range(cxm, -1, -1):
+                    if col_canvas_s[c] > 0.75:
+                        run += 1
+                        if run >= 3:
+                            x_left_p = min(proc_w - 1, c + run)
+                            found_left = True
+                            break
+                    else:
+                        run = 0
+                if not found_left:
+                    x_left_p = 0
+
+                x_right_p = proc_w
+                run = 0
+                found_right = False
+                for c in range(cxm, proc_w):
+                    if col_canvas_s[c] > 0.75:
+                        run += 1
+                        if run >= 3:
+                            x_right_p = max(0, c - run + 1)
+                            found_right = True
+                            break
+                    else:
+                        run = 0
+                if not found_right:
+                    x_right_p = proc_w
 
                 if x_right_p - x_left_p < proc_w * 0.35:
                     col_gx = gx[my1:my2, :].mean(axis=0)
-                    col_gx_s = np.convolve(col_gx, np.ones(5, dtype=np.float32) / 5.0, mode="same")
+                    col_gx_s = np.convolve(col_gx, k5, mode="same")
                     left_min, left_max = max(2, int(proc_w * 0.015)), max(3, int(proc_w * 0.25))
                     right_min, right_max = min(proc_w - 3, int(proc_w * 0.75)), min(proc_w - 2, int(proc_w * 0.985))
                     x_left_p = left_min + int(np.argmax(col_gx_s[left_min:left_max]))
@@ -874,7 +904,7 @@ class ScreenshotExtractorApp:
                     (row_val_p10 > 110.0)
                 )
 
-                is_ui_row = both_canvas | is_faded_row
+                is_ui_row = both_canvas
 
                 need = 2
                 y_top_p, run, found_up = 0, 0, False
@@ -943,7 +973,7 @@ class ScreenshotExtractorApp:
             if wx2 <= wx1:
                 wx1, wx2 = x1, x2
 
-            sy1, sy2 = max(0, y1 - 4), min(H, y1 + 5)
+            sy1, sy2 = max(0, y1 - 3), min(H, y1 + 4)
             if sy2 > sy1 and wx2 > wx1:
                 prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
                 if prof.max() > 6.0:
@@ -951,7 +981,7 @@ class ScreenshotExtractorApp:
                     if abs(peak_y1 - y1) <= 4:
                         y1 = min(H - 2, peak_y1 + 1)
 
-            sy1, sy2 = max(0, y2 - 5), min(H, y2 + 4)
+            sy1, sy2 = max(0, y2 - 4), min(H, y2 + 3)
             if sy2 > sy1 and wx2 > wx1:
                 prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
                 if prof.max() > 6.0:
