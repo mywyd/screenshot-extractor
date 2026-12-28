@@ -609,7 +609,7 @@ class ScreenshotExtractorApp:
         bx1, by1 = int(bx), int(by)
         bx2, by2 = int(bx + bw), int(by + bh)
 
-        # 白卡插画内部必须有大量低梯度纯白背景；满幅照片内部不满足，直接交给满幅照片分支
+        # 白卡插画内部必须有大量低梯度纯白背景；满幅照片不满足
         flat_white = (val >= 246.0) & (sat <= 8.0) & (grad_s <= 8.0)
         flat_white_frac = float(flat_white[by1:by2, bx1:bx2].mean())
         if flat_white_frac < 0.18:
@@ -920,35 +920,32 @@ class ScreenshotExtractorApp:
                 if in_x2 <= in_x1:
                     in_x1, in_x2 = x_left_p, x_right_p
 
-                pure_canvas = (val >= 240.0) & (sat <= 12.0) & (grad <= 12.0)
-                side_canvas = (
-                    pure_canvas[:, ss1:ss2].mean(axis=1) +
-                    pure_canvas[:, ss3:ss4].mean(axis=1)
-                ) * 0.5
+                # 严格双侧条件：单侧亮白背景不能触发 UI 行
+                pure_canvas = (val >= 242.0) & (sat <= 12.0) & (grad <= 10.0)
+                left_canvas = pure_canvas[:, ss1:ss2].mean(axis=1)
+                right_canvas = pure_canvas[:, ss3:ss4].mean(axis=1)
+                both_canvas = (left_canvas > 0.50) & (right_canvas > 0.50)
 
-                ui_light_pix = (
-                    (sat <= 22.0) &
-                    (val >= 175.0) &
-                    (np.abs(B - R) <= 12.0)
+                flat_ui = (
+                    (sat <= 16.0) &
+                    (val >= 185.0) &
+                    (grad <= 10.0) &
+                    (np.abs(B - R) <= 8.0)
                 )
+                left_flat = flat_ui[:, ss1:ss2].mean(axis=1)
+                right_flat = flat_ui[:, ss3:ss4].mean(axis=1)
+                both_flat = (left_flat > 0.65) & (right_flat > 0.65)
 
-                left_ui = ui_light_pix[:, ss1:ss2].mean(axis=1)
-                right_ui = ui_light_pix[:, ss3:ss4].mean(axis=1)
-                side_ui = (left_ui + right_ui) * 0.5
-
-                core_light = ui_light_pix[:, in_x1:in_x2].mean(axis=1)
+                core_light = pure_canvas[:, in_x1:in_x2].mean(axis=1)
                 core_color = (sat[:, in_x1:in_x2] > 28.0).mean(axis=1)
                 core_deep_dark = (val[:, in_x1:in_x2] < 95.0).mean(axis=1)
-
-                is_ui_row = (
-                    (side_canvas > 0.40) |
-                    (side_ui > 0.50) |
-                    (
-                        (core_light > 0.62) &
-                        (core_color < 0.06) &
-                        (core_deep_dark < 0.04)
-                    )
+                core_bg = (
+                    (core_light > 0.70) &
+                    (core_color < 0.05) &
+                    (core_deep_dark < 0.03)
                 )
+
+                is_ui_row = both_canvas | (both_flat & core_bg) | core_bg
 
                 ay1 = int(proc_h * 0.30)
                 ay2 = int(proc_h * 0.70)
@@ -957,23 +954,34 @@ class ScreenshotExtractorApp:
                 photo_score = core_color * 2.0 + core_deep_dark * 2.0 + (1.0 - core_light)
                 anchor = ay1 + int(np.argmax(photo_score[ay1:ay2]))
 
+                # 上下都要求连续 2 行 UI 才停
                 y_top_p = 0
+                run = 0
                 found_up = False
                 for idx in range(anchor, -1, -1):
                     if is_ui_row[idx]:
-                        y_top_p = idx + 1
-                        found_up = True
-                        break
+                        run += 1
+                        if run >= 2:
+                            y_top_p = idx + run
+                            found_up = True
+                            break
+                    else:
+                        run = 0
                 if not found_up:
                     y_top_p = 0
 
                 y_bottom_p = proc_h
+                run = 0
                 found_down = False
                 for idx in range(anchor, proc_h):
                     if is_ui_row[idx]:
-                        y_bottom_p = idx
-                        found_down = True
-                        break
+                        run += 1
+                        if run >= 2:
+                            y_bottom_p = idx - run + 1
+                            found_down = True
+                            break
+                    else:
+                        run = 0
                 if not found_down:
                     y_bottom_p = proc_h
 
