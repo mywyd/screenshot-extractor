@@ -551,6 +551,11 @@ class ScreenshotExtractorApp:
         sat = hsv[:, :, 1].astype(np.float32)
         val = hsv[:, :, 2].astype(np.float32)
 
+        gray_s = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gx_s = np.abs(cv2.Sobel(gray_s, cv2.CV_32F, 1, 0, ksize=3))
+        gy_s = np.abs(cv2.Sobel(gray_s, cv2.CV_32F, 0, 1, ksize=3))
+        grad_s = np.hypot(gx_s, gy_s)
+
         pure_white = (val >= 244.0) & (sat <= 12.0)
         cy1, cy2 = int(proc_h * 0.15), int(proc_h * 0.85)
         cx1, cx2 = int(proc_w * 0.12), int(proc_w * 0.88)
@@ -604,9 +609,10 @@ class ScreenshotExtractorApp:
         bx1, by1 = int(bx), int(by)
         bx2, by2 = int(bx + bw), int(by + bh)
 
-        # 关键修复：满幅照片主体内部几乎没有纯白；白底插画卡片内部有大量白色留白
-        sub_white_frac = float(pure_white[by1:by2, bx1:bx2].mean())
-        if sub_white_frac < 0.12:
+        # 白卡插画内部必须有大量低梯度纯白背景；满幅照片内部不满足，直接交给满幅照片分支
+        flat_white = (val >= 246.0) & (sat <= 8.0) & (grad_s <= 8.0)
+        flat_white_frac = float(flat_white[by1:by2, bx1:bx2].mean())
+        if flat_white_frac < 0.18:
             return None
 
         dark_pix = (val < 185.0)
@@ -621,12 +627,17 @@ class ScreenshotExtractorApp:
         gap = 0
         max_up = max(0, by1 - int(proc_h * 0.22))
         for r in range(by1 - 1, max_up - 1, -1):
+            if pure_white[r, scan_x1:scan_x2].mean() > 0.78:
+                gap += 1
+                if gap >= 2:
+                    break
+                continue
             if dark_pix[r, scan_x1:scan_x2].mean() > 0.0015:
                 top_p = r
                 gap = 0
             else:
                 gap += 1
-                if gap >= 4:
+                if gap >= 3:
                     break
 
         bottom_p = by2
@@ -760,9 +771,9 @@ class ScreenshotExtractorApp:
         y1 = max(0, min(H - 2, y1))
         y2 = max(y1 + 2, min(H, y2))
 
-        inset_x = 2
-        inset_y_top = 2
-        inset_y_bottom = max(3, int(H * 0.002))
+        inset_x = max(2, int(W * 0.002))
+        inset_y_top = max(2, int(H * 0.002))
+        inset_y_bottom = max(3, int(H * 0.0025))
         x1 = min(max(0, x1 + inset_x), W - 2)
         y1 = min(max(0, y1 + inset_y_top), H - 2)
         x2 = max(x1 + 2, min(W, x2 - inset_x))
@@ -879,26 +890,28 @@ class ScreenshotExtractorApp:
 
                 for side in ("left", "right"):
                     if side == "left":
-                        ss1 = max(0, x_left_p - 8)
-                        ss2 = min(proc_w, x_left_p + 9)
+                        ss1 = max(0, x_left_p - 4)
+                        ss2 = min(proc_w, x_left_p + 5)
                     else:
-                        ss1 = max(0, x_right_p - 8)
-                        ss2 = min(proc_w, x_right_p + 9)
+                        ss1 = max(0, x_right_p - 5)
+                        ss2 = min(proc_w, x_right_p + 4)
                     if ss2 > ss1:
                         prof = gx[my1:my2, ss1:ss2].mean(axis=0)
                         if prof.max() > 6.0:
                             peak = ss1 + int(np.argmax(prof))
                             if side == "left":
-                                x_left_p = min(proc_w - 2, peak + 1)
+                                if abs(peak - x_left_p) <= 4:
+                                    x_left_p = min(proc_w - 2, peak + 1)
                             else:
-                                x_right_p = max(x_left_p + 2, peak - 1)
+                                if abs(peak - x_right_p) <= 4:
+                                    x_right_p = max(x_left_p + 2, peak - 1)
 
                 span_w = max(1, x_right_p - x_left_p)
 
-                ss1 = x_left_p + int(span_w * 0.03)
-                ss2 = max(ss1 + 2, x_left_p + int(span_w * 0.11))
-                ss3 = min(x_right_p - 2, x_right_p - int(span_w * 0.11))
-                ss4 = max(ss3 + 2, x_right_p - int(span_w * 0.03))
+                ss1 = x_left_p + max(2, int(span_w * 0.015))
+                ss2 = max(ss1 + 2, x_left_p + int(span_w * 0.06))
+                ss3 = min(x_right_p - 2, x_right_p - int(span_w * 0.06))
+                ss4 = max(ss3 + 2, x_right_p - max(2, int(span_w * 0.015)))
                 ss2 = min(ss2, x_right_p)
                 ss3 = max(ss3, x_left_p)
 
@@ -906,6 +919,12 @@ class ScreenshotExtractorApp:
                 in_x2 = x_right_p - int(span_w * 0.12)
                 if in_x2 <= in_x1:
                     in_x1, in_x2 = x_left_p, x_right_p
+
+                pure_canvas = (val >= 240.0) & (sat <= 12.0) & (grad <= 12.0)
+                side_canvas = (
+                    pure_canvas[:, ss1:ss2].mean(axis=1) +
+                    pure_canvas[:, ss3:ss4].mean(axis=1)
+                ) * 0.5
 
                 ui_light_pix = (
                     (sat <= 22.0) &
@@ -922,16 +941,11 @@ class ScreenshotExtractorApp:
                 core_deep_dark = (val[:, in_x1:in_x2] < 95.0).mean(axis=1)
 
                 is_ui_row = (
-                    (side_ui > 0.55) |
+                    (side_canvas > 0.40) |
+                    (side_ui > 0.50) |
                     (
-                        (core_light > 0.50) &
-                        (side_ui > 0.42) &
-                        (core_color < 0.08) &
-                        (core_deep_dark < 0.06)
-                    ) |
-                    (
-                        (core_light > 0.72) &
-                        (core_color < 0.04) &
+                        (core_light > 0.62) &
+                        (core_color < 0.06) &
                         (core_deep_dark < 0.04)
                     )
                 )
@@ -940,36 +954,26 @@ class ScreenshotExtractorApp:
                 ay2 = int(proc_h * 0.70)
                 if ay2 <= ay1:
                     ay1, ay2 = 0, proc_h
-                photo_score = core_color + core_deep_dark + (1.0 - core_light)
+                photo_score = core_color * 2.0 + core_deep_dark * 2.0 + (1.0 - core_light)
                 anchor = ay1 + int(np.argmax(photo_score[ay1:ay2]))
 
                 y_top_p = 0
-                run = 0
                 found_up = False
                 for idx in range(anchor, -1, -1):
                     if is_ui_row[idx]:
-                        run += 1
-                        if run >= 2:
-                            y_top_p = idx + run
-                            found_up = True
-                            break
-                    else:
-                        run = 0
+                        y_top_p = idx + 1
+                        found_up = True
+                        break
                 if not found_up:
                     y_top_p = 0
 
                 y_bottom_p = proc_h
-                run = 0
                 found_down = False
                 for idx in range(anchor, proc_h):
                     if is_ui_row[idx]:
-                        run += 1
-                        if run >= 2:
-                            y_bottom_p = idx - run + 1
-                            found_down = True
-                            break
-                    else:
-                        run = 0
+                        y_bottom_p = idx
+                        found_down = True
+                        break
                 if not found_down:
                     y_bottom_p = proc_h
 
@@ -998,45 +1002,49 @@ class ScreenshotExtractorApp:
             if hy2 <= hy1:
                 hy1, hy2 = y1, y2
 
-            sx1 = max(0, x1 - 12)
-            sx2 = min(W, x1 + 13)
+            sx1 = max(0, x1 - 6)
+            sx2 = min(W, x1 + 7)
             if sx2 > sx1 and hy2 > hy1:
                 prof = full_gx[hy1:hy2, sx1:sx2].mean(axis=0)
                 if prof.max() > 6.0:
                     peak_x1 = sx1 + int(np.argmax(prof))
-                    x1 = min(W - 2, peak_x1 + 1)
+                    if abs(peak_x1 - x1) <= 5:
+                        x1 = min(W - 2, peak_x1 + 1)
 
-            sx1 = max(0, x2 - 12)
-            sx2 = min(W, x2 + 13)
+            sx1 = max(0, x2 - 7)
+            sx2 = min(W, x2 + 6)
             if sx2 > sx1 and hy2 > hy1:
                 prof = full_gx[hy1:hy2, sx1:sx2].mean(axis=0)
                 if prof.max() > 6.0:
                     peak_x2 = sx1 + int(np.argmax(prof))
-                    x2 = max(x1 + 2, peak_x2 - 1)
+                    if abs(peak_x2 - x2) <= 5:
+                        x2 = max(x1 + 2, peak_x2 - 1)
 
             wx1 = max(0, x1 + int((x2 - x1) * 0.12))
             wx2 = min(W, x2 - int((x2 - x1) * 0.12))
             if wx2 <= wx1:
                 wx1, wx2 = x1, x2
 
-            sy1 = max(0, y1 - 8)
-            sy2 = min(H, y1 + 9)
+            sy1 = max(0, y1 - 4)
+            sy2 = min(H, y1 + 5)
             if sy2 > sy1 and wx2 > wx1:
                 prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
                 if prof.max() > 6.0:
                     peak_y1 = sy1 + int(np.argmax(prof))
-                    y1 = min(H - 2, peak_y1 + 1)
+                    if abs(peak_y1 - y1) <= 4:
+                        y1 = min(H - 2, peak_y1 + 1)
 
-            sy1 = max(0, y2 - 8)
-            sy2 = min(H, y2 + 9)
+            sy1 = max(0, y2 - 5)
+            sy2 = min(H, y2 + 4)
             if sy2 > sy1 and wx2 > wx1:
                 prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
                 if prof.max() > 6.0:
                     peak_y2 = sy1 + int(np.argmax(prof))
-                    y2 = max(y1 + 2, peak_y2 - 1)
+                    if abs(peak_y2 - y2) <= 4:
+                        y2 = max(y1 + 2, peak_y2 - 1)
 
-            inset_x = max(2, int(W * 0.0015))
-            inset_y = max(2, int(H * 0.0015))
+            inset_x = max(3, int(W * 0.0035))
+            inset_y = max(3, int(H * 0.0035))
             x1 = min(max(0, x1 + inset_x), W - 2)
             y1 = min(max(0, y1 + inset_y), H - 2)
             x2 = max(x1 + 2, min(W, x2 - inset_x))
