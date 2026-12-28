@@ -1,3 +1,788 @@
+# -*- coding: utf-8 -*-
+# 作者：李 明
+# 日期：2026-12-19
+# 用途：截图内嵌主图/文档自动提取工具
+
+import os
+import sys
+import json
+import time
+import ctypes
+import datetime
+import cv2
+import numpy as np
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from PIL import Image, ImageGrab, ImageTk
+import threading
+import queue
+
+try:
+    import windnd
+    HAS_DND = True
+except Exception:
+    HAS_DND = False
+
+try:
+    import winsound
+    HAS_SOUND = True
+except Exception:
+    HAS_SOUND = False
+
+
+FORMAT_OPTIONS = [
+    "WebP (推荐·体积小画质高)",
+    "JPG (高质量兼容)",
+    "PNG (无损)"
+]
+
+FORMAT_MAP = {
+    "WebP (推荐·体积小画质高)": ("webp", "WEBP"),
+    "JPG (高质量兼容)": ("jpg", "JPEG"),
+    "PNG (无损)": ("png", "PNG"),
+}
+
+
+def resource_path(rel_path):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel_path)
+
+
+class ScreenshotExtractorApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("截图内嵌图自动提取工具")
+        self.set_window_icon()
+        self.root.geometry("1220x760")
+
+        self.input_files = []
+        self.msg_queue = queue.Queue()
+        self.preview_img = None
+        self._icon_img = None
+        self.is_running = False
+
+        self.config_path = self.get_config_path()
+        self.config = self.load_config()
+
+        self.output_dir = tk.StringVar(value=self.config.get("output_dir", ""))
+        self.format_var = tk.StringVar(value=self.config.get("format", FORMAT_OPTIONS[0]))
+        self.quality_var = tk.StringVar(value=str(self.config.get("quality", 95)))
+        self.auto_watch_var = tk.BooleanVar(value=bool(self.config.get("auto_watch", True)))
+
+        self.watch_enabled = bool(self.config.get("auto_watch", True))
+        self.last_clip_seq = self.get_clipboard_seq()
+        self.watcher_started = False
+
+        self.setup_ui()
+        self.setup_dnd()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        self.root.after(100, self.poll_queue)
+        self.start_clipboard_watcher()
+
+    def set_window_icon(self):
+        try:
+            ico = resource_path("app.ico")
+            if os.path.isfile(ico):
+                self.root.iconbitmap(ico)
+                return
+        except Exception:
+            pass
+        try:
+            png = resource_path("app.png")
+            if os.path.isfile(png):
+                self._icon_img = ImageTk.PhotoImage(Image.open(png))
+                self.root.iconphoto(True, self._icon_img)
+        except Exception:
+            pass
+
+    @staticmethod
+    def get_config_path():
+        base = os.getenv("APPDATA") or os.path.expanduser("~")
+        cfg_dir = os.path.join(base, "ScreenshotExtractor")
+        os.makedirs(cfg_dir, exist_ok=True)
+        return os.path.join(cfg_dir, "config.json")
+
+    def load_config(self):
+        try:
+            if os.path.isfile(self.config_path):
+                with open(self.config_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+        except Exception:
+            pass
+        return {}
+
+    def save_config(self):
+        data = {
+            "output_dir": self.output_dir.get().strip(),
+            "format": self.format_var.get(),
+            "quality": self.quality_var.get(),
+            "auto_watch": bool(self.auto_watch_var.get()),
+        }
+        try:
+            with open(self.config_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def setup_ui(self):
+        top = ttk.Frame(self.root, padding=10)
+        top.pack(fill=tk.X)
+
+        row1 = ttk.Frame(top)
+        row1.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Button(row1, text="选择图片", command=self.select_images).pack(side=tk.LEFT, padx=3)
+        ttk.Button(row1, text="选择文件夹", command=self.select_folder).pack(side=tk.LEFT, padx=3)
+        ttk.Button(row1, text="选择输出目录", command=self.select_output).pack(side=tk.LEFT, padx=3)
+        ttk.Button(row1, text="处理剪贴板 (Ctrl+V)", command=self.process_clipboard_now).pack(side=tk.LEFT, padx=3)
+
+        self.btn_run = ttk.Button(row1, text="开始批量提取", command=self.start_process)
+        self.btn_run.pack(side=tk.LEFT, padx=10)
+
+        ttk.Button(row1, text="关于", command=self.show_about).pack(side=tk.LEFT, padx=3)
+
+        row2 = ttk.Frame(top)
+        row2.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Label(row2, text="输出目录:").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(row2, textvariable=self.output_dir, width=44).pack(side=tk.LEFT, padx=2)
+        ttk.Label(row2, text="（自动记住；留空则按默认位置保存）", foreground="#666").pack(side=tk.LEFT, padx=6)
+
+        row3 = ttk.Frame(top)
+        row3.pack(fill=tk.X)
+
+        ttk.Label(row3, text="输出格式:").pack(side=tk.LEFT, padx=(0, 4))
+        fmt_box = ttk.Combobox(
+            row3,
+            textvariable=self.format_var,
+            values=FORMAT_OPTIONS,
+            state="readonly",
+            width=26
+        )
+        fmt_box.pack(side=tk.LEFT, padx=(0, 14))
+        fmt_box.bind("<<ComboboxSelected>>", lambda e: self.save_config())
+
+        ttk.Label(row3, text="质量 (1-100):").pack(side=tk.LEFT, padx=(0, 4))
+        q_spin = ttk.Spinbox(row3, from_=1, to=100, textvariable=self.quality_var, width=6)
+        q_spin.pack(side=tk.LEFT, padx=(0, 14))
+        q_spin.bind("<FocusOut>", lambda e: self.save_config())
+
+        ttk.Checkbutton(
+            row3,
+            text="自动监听剪贴板 (Alt+PrintScreen)",
+            variable=self.auto_watch_var,
+            command=self.on_toggle_watch
+        ).pack(side=tk.LEFT, padx=(0, 10))
+
+        self.watch_status_var = tk.StringVar(
+            value="监听中：等待截图..." if self.watch_enabled else "剪贴板监听已关闭"
+        )
+        self.watch_status_label = ttk.Label(
+            row3,
+            textvariable=self.watch_status_var,
+            foreground="#0b8a2c" if self.watch_enabled else "#888"
+        )
+        self.watch_status_label.pack(side=tk.LEFT)
+
+        tips = ttk.Label(
+            self.root,
+            text="支持拖入图片/文件夹、列表移除文件 | 留空目录时：批量存原图旁“提取结果”，剪贴板存桌面“提取结果”",
+            padding=(10, 4),
+            foreground="#0b61a4",
+            wraplength=1180,
+            justify=tk.LEFT
+        )
+        tips.pack(fill=tk.X)
+
+        mid = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
+        mid.pack(fill=tk.BOTH, expand=True, padx=10, pady=6)
+
+        left = ttk.LabelFrame(mid, text="处理队列 / 日志")
+        mid.add(left, weight=2)
+
+        list_toolbar = ttk.Frame(left)
+        list_toolbar.pack(fill=tk.X, padx=5, pady=(5, 2))
+        ttk.Button(list_toolbar, text="移除选中", command=self.remove_selected).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(list_toolbar, text="清空列表", command=self.clear_files).pack(side=tk.LEFT)
+
+        list_frame = ttk.Frame(left)
+        list_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=2)
+        self.listbox = tk.Listbox(list_frame, height=16, selectmode=tk.EXTENDED)
+        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        lb_scroll = ttk.Scrollbar(list_frame, command=self.listbox.yview)
+        lb_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.listbox.configure(yscrollcommand=lb_scroll.set)
+        self.listbox.bind("<Delete>", lambda e: self.remove_selected())
+
+        log_frame = ttk.Frame(left)
+        log_frame.pack(fill=tk.X, padx=5, pady=(4, 5))
+        self.log_text = tk.Text(log_frame, height=8, state=tk.DISABLED)
+        self.log_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        scroll = ttk.Scrollbar(log_frame, command=self.log_text.yview)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.log_text.configure(yscrollcommand=scroll.set)
+
+        right = ttk.LabelFrame(mid, text="最近一张提取预览")
+        mid.add(right, weight=3)
+        self.preview_label = ttk.Label(right, text="等待处理...", anchor=tk.CENTER)
+        self.preview_label.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+
+        bottom = ttk.Frame(self.root, padding=(10, 4))
+        bottom.pack(fill=tk.X)
+        self.progress = ttk.Progressbar(bottom, mode="determinate")
+        self.progress.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        self.status_var = tk.StringVar(value="就绪")
+        ttk.Label(bottom, textvariable=self.status_var).pack(side=tk.RIGHT)
+
+        self.root.bind("<Control-v>", self.on_ctrl_v)
+        self.root.bind("<Control-V>", self.on_ctrl_v)
+
+    def show_about(self):
+        messagebox.showinfo(
+            "关于",
+            "截图内嵌图自动提取工具\n\n"
+            "作者：李 明\n"
+            "日期：2026年12月19日\n\n"
+            "支持照片与白底文档截图的内嵌区域提取，支持批量、拖拽、剪贴板监听与多格式导出。"
+        )
+
+    def on_ctrl_v(self, event):
+        widget = self.root.focus_get()
+        if widget and isinstance(widget, (tk.Entry, ttk.Entry, tk.Text)):
+            return
+        self.process_clipboard_now()
+
+    def setup_dnd(self):
+        if HAS_DND:
+            windnd.hook_dropfiles(self.root, func=self.on_drop)
+
+    def on_toggle_watch(self):
+        self.watch_enabled = bool(self.auto_watch_var.get())
+        if self.watch_enabled:
+            self.watch_status_var.set("监听中：等待截图...")
+            self.watch_status_label.configure(foreground="#0b8a2c")
+        else:
+            self.watch_status_var.set("剪贴板监听已关闭")
+            self.watch_status_label.configure(foreground="#888")
+        self.save_config()
+        self.log("剪贴板自动监听: " + ("开启" if self.watch_enabled else "关闭"))
+
+    @staticmethod
+    def get_clipboard_seq():
+        try:
+            return int(ctypes.windll.user32.GetClipboardSequenceNumber())
+        except Exception:
+            return 0
+
+    def start_clipboard_watcher(self):
+        if self.watcher_started:
+            return
+        self.watcher_started = True
+        threading.Thread(target=self.clipboard_watch_loop, daemon=True).start()
+
+    def clipboard_watch_loop(self):
+        while True:
+            try:
+                if not self.watch_enabled:
+                    time.sleep(0.35)
+                    self.last_clip_seq = self.get_clipboard_seq()
+                    continue
+
+                seq = self.get_clipboard_seq()
+                if seq == self.last_clip_seq or seq == 0:
+                    time.sleep(0.25)
+                    continue
+
+                time.sleep(0.16)
+
+                try:
+                    clip = ImageGrab.grabclipboard()
+                except Exception:
+                    time.sleep(0.20)
+                    continue
+
+                self.last_clip_seq = seq
+
+                if not isinstance(clip, Image.Image):
+                    continue
+                if clip.width < 160 or clip.height < 120:
+                    continue
+
+                while self.is_running:
+                    time.sleep(0.06)
+
+                self.handle_clipboard_image(clip, is_auto=True)
+            except Exception:
+                time.sleep(0.4)
+
+    def process_clipboard_now(self):
+        try:
+            clip = ImageGrab.grabclipboard()
+            if not isinstance(clip, Image.Image):
+                messagebox.showinfo("提示", "当前剪贴板里没有图片。")
+                return
+            self.last_clip_seq = self.get_clipboard_seq()
+            if self.is_running:
+                messagebox.showinfo("提示", "正在处理上一张图片，请稍候再试。")
+                return
+            self.handle_clipboard_image(clip, is_auto=False)
+        except Exception as e:
+            messagebox.showerror("错误", f"读取剪贴板失败: {e}")
+
+    def get_output_dir(self, for_clipboard=False):
+        p = self.output_dir.get().strip()
+        if p:
+            return p
+        if not for_clipboard:
+            return None
+        desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+        if not os.path.isdir(desktop):
+            desktop = os.path.join(os.path.expanduser("~"), "Pictures")
+        return os.path.join(desktop, "提取结果")
+
+    def get_quality(self):
+        try:
+            q = int(str(self.quality_var.get()).strip())
+            return max(1, min(100, q))
+        except Exception:
+            return 95
+
+    def handle_clipboard_image(self, pil_img, is_auto=False):
+        if self.is_running:
+            return
+        self.is_running = True
+        threading.Thread(
+            target=self._process_clipboard_worker,
+            args=(pil_img, is_auto),
+            daemon=True
+        ).start()
+
+    def _process_clipboard_worker(self, pil_img, is_auto=False):
+        try:
+            cv_img = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
+            x, y, w, h = self.extract_main_embedded(cv_img)
+            crop = cv_img[y:y + h, x:x + w].copy()
+
+            out_dir = self.get_output_dir(for_clipboard=True)
+            os.makedirs(out_dir, exist_ok=True)
+
+            fmt_label = self.format_var.get()
+            ext, _ = FORMAT_MAP.get(fmt_label, ("webp", "WEBP"))
+            quality = self.get_quality()
+
+            now = datetime.datetime.now()
+            fname = f"截图提取_{now.strftime('%Y%m%d_%H%M%S_%f')[:-3]}.{ext}"
+            out_path = os.path.join(out_dir, fname)
+
+            rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+            out_pil = Image.fromarray(rgb)
+            self.save_with_quality(out_pil, out_path, fmt_label, quality)
+
+            size_kb = os.path.getsize(out_path) / 1024.0
+            mode_txt = "自动剪贴板" if is_auto else "手动剪贴板"
+            self.msg_queue.put(("log", f"[{mode_txt}] 成功: {fname} -> {w}x{h} | {ext.upper()} | {size_kb:.1f} KB"))
+            self.msg_queue.put(("preview", out_pil))
+            self.msg_queue.put(("status", f"已完成剪贴板提取: {fname} ({size_kb:.1f} KB)"))
+
+            if HAS_SOUND:
+                try:
+                    winsound.MessageBeep(winsound.MB_OK)
+                except Exception:
+                    pass
+        except Exception as e:
+            self.msg_queue.put(("log", f"[剪贴板错误] {e}"))
+        finally:
+            self.is_running = False
+
+    def on_drop(self, files):
+        paths = [f.decode("gbk", errors="ignore") if isinstance(f, bytes) else str(f) for f in files]
+        added = 0
+        exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+        for p in paths:
+            if os.path.isdir(p):
+                for name in os.listdir(p):
+                    fp = os.path.join(p, name)
+                    if os.path.isfile(fp) and os.path.splitext(name)[1].lower() in exts:
+                        self.add_file(fp)
+                        added += 1
+            elif os.path.isfile(p) and os.path.splitext(p)[1].lower() in exts:
+                self.add_file(p)
+                added += 1
+        self.log(f"拖入添加了 {added} 张图片")
+
+    def add_file(self, path):
+        if path not in self.input_files:
+            self.input_files.append(path)
+            self.listbox.insert(tk.END, os.path.basename(path))
+
+    def remove_selected(self):
+        sel = list(self.listbox.curselection())
+        if not sel:
+            return
+        for idx in sorted(sel, reverse=True):
+            self.listbox.delete(idx)
+            if 0 <= idx < len(self.input_files):
+                del self.input_files[idx]
+        self.log(f"已移除 {len(sel)} 个文件")
+
+    def clear_files(self):
+        if not self.input_files:
+            return
+        count = len(self.input_files)
+        self.listbox.delete(0, tk.END)
+        self.input_files.clear()
+        self.log(f"已清空 {count} 个待处理文件")
+
+    def select_images(self):
+        files = filedialog.askopenfilenames(
+            filetypes=[("Images", "*.png *.jpg *.jpeg *.bmp *.webp")]
+        )
+        for f in files:
+            self.add_file(f)
+
+    def select_folder(self):
+        folder = filedialog.askdirectory()
+        if not folder:
+            return
+        exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+        for name in sorted(os.listdir(folder)):
+            fp = os.path.join(folder, name)
+            if os.path.isfile(fp) and os.path.splitext(name)[1].lower() in exts:
+                self.add_file(fp)
+        self.log(f"已添加文件夹: {folder}")
+
+    def select_output(self):
+        folder = filedialog.askdirectory(initialdir=self.output_dir.get().strip() or None)
+        if folder:
+            self.output_dir.set(folder)
+            self.save_config()
+            self.log(f"输出目录已更新并保存: {folder}")
+
+    def log(self, text):
+        self.log_text.configure(state=tk.NORMAL)
+        self.log_text.insert(tk.END, text + "\n")
+        self.log_text.see(tk.END)
+        self.log_text.configure(state=tk.DISABLED)
+
+    def poll_queue(self):
+        try:
+            while True:
+                item = self.msg_queue.get_nowait()
+                kind = item[0]
+                if kind == "log":
+                    self.log(item[1])
+                elif kind == "status":
+                    self.status_var.set(item[1])
+                elif kind == "progress":
+                    self.progress["maximum"] = item[1]
+                    self.progress["value"] = item[2]
+                elif kind == "preview":
+                    self.show_preview(item[1])
+                elif kind == "done":
+                    self.is_running = False
+                    self.btn_run.configure(state=tk.NORMAL)
+                    self.status_var.set(item[1])
+                    messagebox.showinfo("完成", item[1])
+        except queue.Empty:
+            pass
+        self.root.after(100, self.poll_queue)
+
+    def show_preview(self, pil_img):
+        w = self.preview_label.winfo_width() or 600
+        h = self.preview_label.winfo_height() or 500
+        img = pil_img.copy()
+        img.thumbnail((max(w - 20, 300), max(h - 20, 300)))
+        self.preview_img = ImageTk.PhotoImage(img)
+        self.preview_label.configure(image=self.preview_img, text="")
+
+    @staticmethod
+    def imread_unicode(path):
+        data = np.fromfile(path, dtype=np.uint8)
+        return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+    @staticmethod
+    def longest_true_run(arr, bridge_gap=2, anchor=None):
+        n = len(arr)
+        if n == 0:
+            return 0, 0
+        bridged = arr.astype(bool).copy()
+        i = 0
+        while i < n:
+            if not bridged[i]:
+                s = i
+                while i < n and not bridged[i]:
+                    i += 1
+                if s > 0 and i < n and (i - s) <= bridge_gap:
+                    bridged[s:i] = True
+            else:
+                i += 1
+
+        runs = []
+        i = 0
+        while i < n:
+            if bridged[i]:
+                s = i
+                while i < n and bridged[i]:
+                    i += 1
+                runs.append((s, i))
+            else:
+                i += 1
+
+        if not runs:
+            return 0, 0
+
+        if anchor is not None:
+            candidates = [r for r in runs if r[0] <= anchor < r[1]]
+            if candidates:
+                return max(candidates, key=lambda r: r[1] - r[0])
+
+        return max(runs, key=lambda r: r[1] - r[0])
+
+    @classmethod
+    def extract_white_card_full(cls, img):
+        H, W = img.shape[:2]
+        proc_w = 640
+        scale = proc_w / float(W)
+        proc_h = max(1, int(round(H * scale)))
+        small = cv2.resize(img, (proc_w, proc_h), interpolation=cv2.INTER_AREA)
+
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        sat = hsv[:, :, 1].astype(np.float32)
+        val = hsv[:, :, 2].astype(np.float32)
+
+        gray_s = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gx_s = np.abs(cv2.Sobel(gray_s, cv2.CV_32F, 1, 0, ksize=3))
+        gy_s = np.abs(cv2.Sobel(gray_s, cv2.CV_32F, 0, 1, ksize=3))
+        grad_s = np.hypot(gx_s, gy_s)
+
+        pure_white = (val >= 244.0) & (sat <= 12.0)
+        cy1, cy2 = int(proc_h * 0.15), int(proc_h * 0.85)
+        cx1, cx2 = int(proc_w * 0.12), int(proc_w * 0.88)
+        if cy2 <= cy1 or cx2 <= cx1:
+            return None
+
+        white_frac = float(pure_white[cy1:cy2, cx1:cx2].mean())
+        if white_frac < 0.26:
+            return None
+
+        strong = (sat > 22.0) | (val < 100.0)
+        strong_u8 = strong.astype(np.uint8) * 255
+
+        k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        s_open = cv2.morphologyEx(strong_u8, cv2.MORPH_OPEN, k_open)
+
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+        s_close = cv2.morphologyEx(s_open, cv2.MORPH_CLOSE, k_close)
+
+        contours, _ = cv2.findContours(s_close, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        total_area = float(proc_w * proc_h)
+        best = None
+        best_score = -1.0
+
+        for cnt in contours:
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            ratio = (bw * bh) / total_area
+            if ratio < 0.03:
+                continue
+            if bw < proc_w * 0.22 or bh < proc_h * 0.15:
+                continue
+
+            cx = (bx + bw / 2.0) / proc_w
+            cy = (by + bh / 2.0) / proc_h
+            center_dist = abs(cx - 0.5) + abs(cy - 0.5)
+
+            sub_sat = sat[by:by + bh, bx:bx + bw]
+            color_ratio = float((sub_sat > 25.0).mean())
+            if color_ratio < 0.03:
+                continue
+
+            score = ratio * (1.0 + color_ratio) - center_dist * 0.5
+            if score > best_score:
+                best_score = score
+                best = (bx, by, bw, bh)
+
+        if best is None:
+            return None
+
+        bx, by, bw, bh = best
+        bx1, by1 = int(bx), int(by)
+        bx2, by2 = int(bx + bw), int(by + bh)
+
+        # 白底插画卡片内部必须有大量低梯度纯白背景；满幅照片不满足
+        flat_white = (val >= 246.0) & (sat <= 8.0) & (grad_s <= 8.0)
+        flat_white_frac = float(flat_white[by1:by2, bx1:bx2].mean())
+        if flat_white_frac < 0.20:
+            return None
+
+        dark_pix = (val < 185.0)
+        content_pix = (sat > 18.0) | (val < 155.0)
+
+        scan_x1 = max(0, bx1 + int(bw * 0.05))
+        scan_x2 = min(proc_w, bx2 - int(bw * 0.05))
+        if scan_x2 <= scan_x1:
+            scan_x1, scan_x2 = bx1, bx2
+
+        top_p = by1
+        gap = 0
+        max_up = max(0, by1 - int(proc_h * 0.22))
+        for r in range(by1 - 1, max_up - 1, -1):
+            if pure_white[r, scan_x1:scan_x2].mean() > 0.78:
+                gap += 1
+                if gap >= 2:
+                    break
+                continue
+            if dark_pix[r, scan_x1:scan_x2].mean() > 0.0015:
+                top_p = r
+                gap = 0
+            else:
+                gap += 1
+                if gap >= 3:
+                    break
+
+        bottom_p = by2
+        gap = 0
+        max_down = min(proc_h - 1, by2 + int(proc_h * 0.12))
+
+        sb_x1 = max(0, bx1)
+        sb_x2 = min(proc_w, bx2)
+        if sb_x2 <= sb_x1:
+            sb_x1, sb_x2 = scan_x1, scan_x2
+
+        strong_bottom_pix = (sat > 15.0) | (val < 115.0)
+        gray_text_pix = (sat <= 8.0) & (val >= 110.0) & (val <= 225.0)
+
+        for r in range(by2 + 1, max_down + 1):
+            row_white = pure_white[r, sb_x1:sb_x2].mean()
+            if row_white > 0.78:
+                break
+
+            row_sb = strong_bottom_pix[r, sb_x1:sb_x2].mean()
+            row_gray = gray_text_pix[r, sb_x1:sb_x2].mean()
+
+            if row_gray > 0.004 and row_sb < 0.01:
+                break
+
+            if row_sb > 0.002:
+                bottom_p = r + 1
+                gap = 0
+            else:
+                gap += 1
+                if gap >= 2:
+                    break
+
+        v1 = max(0, min(proc_h - 1, top_p + int((bottom_p - top_p) * 0.05)))
+        v2 = max(v1 + 1, min(proc_h, bottom_p - int((bottom_p - top_p) * 0.05)))
+        if v2 <= v1:
+            v1, v2 = max(0, top_p), min(proc_h, bottom_p)
+
+        left_p = bx1
+        gap = 0
+        max_left = max(0, bx1 - int(proc_w * 0.20))
+        for c in range(bx1 - 1, max_left - 1, -1):
+            if content_pix[v1:v2, c].mean() > 0.002:
+                left_p = c
+                gap = 0
+            else:
+                gap += 1
+                if gap >= 5:
+                    break
+
+        right_p = bx2
+        gap = 0
+        max_right = min(proc_w - 1, bx2 + int(proc_w * 0.20))
+        for c in range(bx2, max_right + 1):
+            if content_pix[v1:v2, c].mean() > 0.002:
+                right_p = c + 1
+                gap = 0
+            else:
+                gap += 1
+                if gap >= 5:
+                    break
+
+        if right_p - left_p > 30:
+            tx1 = left_p + int((right_p - left_p) * 0.35)
+            tx2 = right_p - max(2, int((right_p - left_p) * 0.03))
+            if tx2 > tx1 + 2:
+                max_trim = max(6, int(proc_h * 0.035))
+                for _ in range(max_trim):
+                    if bottom_p <= top_p + int(proc_h * 0.15):
+                        break
+                    r = bottom_p - 1
+                    rsat = sat[r, tx1:tx2]
+                    rval = val[r, tx1:tx2]
+                    rwhite = float(pure_white[r, tx1:tx2].mean())
+                    rgray = float(((rsat <= 10.0) & (rval >= 95.0) & (rval <= 225.0)).mean())
+                    rcol = float((rsat > 15.0).mean())
+                    if rwhite > 0.80 or (rgray > 0.008 and rcol < 0.02):
+                        bottom_p -= 1
+                    else:
+                        break
+
+        pad_x_max = int(proc_w * 0.015)
+        pad_y_max_top = int(proc_h * 0.015)
+        pad_y_max_bottom = int(proc_h * 0.005)
+        pure_white_strict = (val >= 244.0) & (sat <= 8.0)
+
+        add_l = 0
+        for c in range(left_p - 1, max(-1, left_p - 1 - pad_x_max), -1):
+            if c >= 0 and pure_white_strict[v1:v2, c].mean() > 0.92:
+                add_l += 1
+            else:
+                break
+
+        add_r = 0
+        for c in range(right_p, min(proc_w, right_p + pad_x_max)):
+            if pure_white_strict[v1:v2, c].mean() > 0.92:
+                add_r += 1
+            else:
+                break
+
+        add_t = 0
+        for r in range(top_p - 1, max(-1, top_p - 1 - pad_y_max_top), -1):
+            if r >= 0 and pure_white_strict[r, scan_x1:scan_x2].mean() > 0.92:
+                add_t += 1
+            else:
+                break
+
+        add_b = 0
+        for r in range(bottom_p, min(proc_h, bottom_p + pad_y_max_bottom)):
+            if pure_white_strict[r, sb_x1:sb_x2].mean() > 0.95:
+                add_b += 1
+            else:
+                break
+
+        left_p = max(0, left_p - add_l)
+        right_p = min(proc_w, right_p + add_r)
+        top_p = max(0, top_p - add_t)
+        bottom_p = min(proc_h, bottom_p + add_b)
+
+        if right_p - left_p < proc_w * 0.20 or bottom_p - top_p < proc_h * 0.15:
+            return None
+
+        inv = 1.0 / scale
+        x1 = int(round(left_p * inv))
+        x2 = int(round(right_p * inv))
+        y1 = int(round(top_p * inv))
+        y2 = int(round(bottom_p * inv))
+
+        x1 = max(0, min(W - 2, x1))
+        x2 = max(x1 + 2, min(W, x2))
+        y1 = max(0, min(H - 2, y1))
+        y2 = max(y1 + 2, min(H, y2))
+
+        inset_x = max(2, int(W * 0.002))
+        inset_y_top = max(2, int(H * 0.002))
+        inset_y_bottom = max(3, int(H * 0.0025))
+        x1 = min(max(0, x1 + inset_x), W - 2)
+        y1 = min(max(0, y1 + inset_y_top), H - 2)
+        x2 = max(x1 + 2, min(W, x2 - inset_x))
+        y2 = max(y1 + 2, min(H, y2 - inset_y_bottom))
+
+        w = max(1, min(W - x1, x2 - x1))
+        h = max(1, min(H - y1, y2 - y1))
+        return x1, y1, w, h
+
     @classmethod
     def extract_main_embedded(cls, img):
         H, W = img.shape[:2]
@@ -135,17 +920,17 @@
                 if in_x2 <= in_x1:
                     in_x1, in_x2 = x_left_p, x_right_p
 
-                # 严格纯白画布：只在左右两侧同时为纯白且核心无内容时判为 UI 行
-                strict_canvas = (val >= 245.0) & (sat <= 10.0) & (grad <= 8.0)
+                # 双侧同时满足纯白画布才判为 UI 行，避免照片内部白箱/白衣误切
+                strict_canvas = (val >= 240.0) & (sat <= 12.0) & (grad <= 10.0)
                 left_canvas = strict_canvas[:, ss1:ss2].mean(axis=1)
                 right_canvas = strict_canvas[:, ss3:ss4].mean(axis=1)
-                both_canvas = (left_canvas > 0.60) & (right_canvas > 0.60)
+                both_canvas = (left_canvas > 0.58) & (right_canvas > 0.58)
 
                 core_white = strict_canvas[:, in_x1:in_x2].mean(axis=1)
-                core_color = (sat[:, in_x1:in_x2] > 18.0).mean(axis=1)
-                core_dark = (val[:, in_x1:in_x2] < 155.0).mean(axis=1)
-                core_grad = (grad[:, in_x1:in_x2] > 18.0).mean(axis=1)
-                core_busy = (core_color > 0.03) | (core_dark > 0.03) | (core_grad > 0.03)
+                core_color = (sat[:, in_x1:in_x2] > 20.0).mean(axis=1)
+                core_dark = (val[:, in_x1:in_x2] < 135.0).mean(axis=1)
+                core_grad = (grad[:, in_x1:in_x2] > 16.0).mean(axis=1)
+                core_busy = (core_color > 0.035) | (core_dark > 0.035) | (core_grad > 0.045)
 
                 is_ui_row = both_canvas & (~core_busy)
 
@@ -571,3 +1356,92 @@
         w = max(1, min(W - x1, x2 - x1))
         h = max(1, min(H - y1, y2 - y1))
         return x1, y1, w, h
+
+    @staticmethod
+    def save_with_quality(pil_img, out_path, fmt_label, quality):
+        if fmt_label == "PNG (无损)":
+            pil_img.save(out_path, format="PNG", optimize=True, compress_level=9)
+        elif fmt_label == "JPG (高质量兼容)":
+            pil_img.save(
+                out_path,
+                format="JPEG",
+                quality=quality,
+                optimize=True,
+                progressive=True,
+                subsampling=0
+            )
+        else:
+            try:
+                pil_img.save(out_path, format="WEBP", quality=quality, method=6)
+            except Exception:
+                bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+                ok, buf = cv2.imencode(".webp", bgr, [int(cv2.IMWRITE_WEBP_QUALITY), quality])
+                if not ok:
+                    raise
+                buf.tofile(out_path)
+
+    def start_process(self):
+        if self.is_running:
+            return
+        if not self.input_files:
+            messagebox.showwarning("提示", "请先添加图片或拖入文件夹")
+            return
+
+        self.save_config()
+        self.is_running = True
+        self.btn_run.configure(state=tk.DISABLED)
+        threading.Thread(target=self.worker, daemon=True).start()
+
+    def worker(self):
+        files = list(self.input_files)
+        total = len(files)
+        self.msg_queue.put(("progress", total, 0))
+
+        base_out = self.get_output_dir(for_clipboard=False)
+        fmt_label = self.format_var.get()
+        ext, _ = FORMAT_MAP.get(fmt_label, ("webp", "WEBP"))
+        quality = self.get_quality()
+
+        success = 0
+
+        for idx, path in enumerate(files, 1):
+            try:
+                img = self.imread_unicode(path)
+                if img is None:
+                    self.msg_queue.put(("log", f"[跳过] 读取失败: {os.path.basename(path)}"))
+                    continue
+
+                x, y, w, h = self.extract_main_embedded(img)
+                crop = img[y:y + h, x:x + w].copy()
+
+                out_dir = base_out or os.path.join(os.path.dirname(path), "提取结果")
+                os.makedirs(out_dir, exist_ok=True)
+                name = os.path.splitext(os.path.basename(path))[0]
+                out_path = os.path.join(out_dir, f"{name}_提取.{ext}")
+
+                rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+                pil = Image.fromarray(rgb)
+                self.save_with_quality(pil, out_path, fmt_label, quality)
+
+                size_kb = os.path.getsize(out_path) / 1024.0
+                success += 1
+                self.msg_queue.put(
+                    ("log", f"[{idx}/{total}] 成功: {os.path.basename(path)} -> {w}x{h} | {ext.upper()} | {size_kb:.1f} KB")
+                )
+                self.msg_queue.put(("progress", total, idx))
+                self.msg_queue.put(("preview", pil))
+
+            except Exception as e:
+                self.msg_queue.put(("log", f"[错误] {os.path.basename(path)}: {e}"))
+
+        self.msg_queue.put(("done", f"批量完成：成功 {success}/{total} 张"))
+
+    def on_close(self):
+        self.save_config()
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = ScreenshotExtractorApp(root)
+    root.mainloop()
