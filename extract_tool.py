@@ -538,7 +538,6 @@ class ScreenshotExtractorApp:
         if cy2 <= cy1 or cx2 <= cx1:
             return None
 
-        # 只有白底插画卡片内部才有大量低梯度平坦纯白；满幅照片不满足
         flat_white = (val >= 246.0) & (sat <= 8.0) & (grad_s <= 8.0)
         if float(flat_white[cy1:cy2, cx1:cx2].mean()) < 0.18:
             return None
@@ -744,7 +743,7 @@ class ScreenshotExtractorApp:
         mask_sat = float(cv2.cvtColor(np.uint8([[mask_bgr]]), cv2.COLOR_BGR2HSV)[0, 0, 1])
         mask_blue = float(mask_bgr[0] - mask_bgr[2])
 
-        # 新版纯白/浅白图片查看器
+        # 新版白底/浅白查看器
         if mask_val > 232.0 and mask_sat < 26.0:
             white_card = cls.extract_white_card_full(img)
             if white_card is not None:
@@ -829,22 +828,53 @@ class ScreenshotExtractorApp:
                 ss4 = max(ss3 + 2, x_right_p - max(2, int(span_w * 0.015)))
                 ss2, ss3 = min(ss2, x_right_p), max(ss3, x_left_p)
 
+                in_x1 = x_left_p + int(span_w * 0.12)
+                in_x2 = x_right_p - int(span_w * 0.12)
+                if in_x2 <= in_x1:
+                    in_x1, in_x2 = x_left_p, x_right_p
+
+                # 1) 左右外侧同时为白画布
                 left_canvas = canvas_pix[:, ss1:ss2].mean(axis=1)
                 right_canvas = canvas_pix[:, ss3:ss4].mean(axis=1)
                 both_canvas = (left_canvas > 0.55) & (right_canvas > 0.55)
 
-                # 关键：淡化预览虽然淡，但内部仍有内容；不能要求 ~core_busy。
-                # 只要主图左右外侧条带同时是白画布，就判定为 UI/淡化预览行。
-                is_ui_row = both_canvas
+                # 2) 淡预览检测：与主图中心基准相比，内容强度/饱和/对比度骤降
+                val_core = val[:, in_x1:in_x2]
+                sat_core = sat[:, in_x1:in_x2]
+                grad_core = grad[:, in_x1:in_x2]
+                gray_core = gray[:, in_x1:in_x2]
+
+                row_color = (sat_core > 30.0).mean(axis=1)
+                row_dark = (val_core < 115.0).mean(axis=1)
+                row_grad = (grad_core > 28.0).mean(axis=1)
+                row_score = row_color * 1.2 + row_dark * 1.5 + row_grad * 1.0
+
+                row_sat_mean = sat_core.mean(axis=1)
+                row_val_p10 = np.percentile(val_core, 10, axis=1)
+                row_std = gray_core.std(axis=1)
 
                 ay1, ay2 = int(proc_h * 0.28), int(proc_h * 0.72)
                 if ay2 <= ay1:
                     ay1, ay2 = 0, proc_h
-                core_color = (sat[:, x_left_p:x_right_p] > 22.0).mean(axis=1)
-                core_dark = (val[:, x_left_p:x_right_p] < 135.0).mean(axis=1)
-                core_grad = (grad[:, x_left_p:x_right_p] > 18.0).mean(axis=1)
-                photo_score = core_color * 2.0 + core_dark * 2.0 + core_grad * 2.0 + (1.0 - 0.5 * (left_canvas + right_canvas))
+                photo_score = row_score + row_color * 1.0 + row_dark * 1.0 + row_grad * 1.0
                 anchor = ay1 + int(np.argmax(photo_score[ay1:ay2]))
+
+                r1 = max(0, anchor - int(proc_h * 0.12))
+                r2 = min(proc_h, anchor + int(proc_h * 0.12))
+                if r2 <= r1:
+                    r1, r2 = 0, proc_h
+                base_score = max(0.08, float(np.median(row_score[r1:r2])))
+                base_sat = max(15.0, float(np.median(row_sat_mean[r1:r2])))
+                base_std = max(15.0, float(np.median(row_std[r1:r2])))
+
+                is_faded_row = (
+                    (row_score < base_score * 0.45) &
+                    (row_sat_mean < max(22.0, base_sat * 0.55)) &
+                    (row_std < max(28.0, base_std * 0.60)) &
+                    (row_val_p10 > 110.0)
+                )
+
+                is_ui_row = both_canvas | is_faded_row
 
                 need = 2
                 y_top_p, run, found_up = 0, 0, False
@@ -938,7 +968,7 @@ class ScreenshotExtractorApp:
 
             return x1, y1, max(1, min(W - x1, x2 - x1)), max(1, min(H - y1, y2 - y1))
 
-        # 旧版灰色遮罩样式（保持原有逻辑）
+        # 旧版灰色遮罩样式（保持原逻辑不变）
         y_band1, y_band2 = int(proc_h * 0.18), int(proc_h * 0.82)
         if y_band2 <= y_band1:
             y_band1, y_band2 = int(proc_h * 0.10), int(proc_h * 0.90)
