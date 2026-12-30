@@ -538,8 +538,8 @@ class ScreenshotExtractorApp:
         if cy2 <= cy1 or cx2 <= cx1:
             return None
 
-        # 外部是白底查看器才继续
-        if float(pure_white[cy1:cy2, cx1:cx2].mean()) < 0.20:
+        # 满幅照片中心区没有大面积纯白；只有白底插画/文档才进入白卡分支
+        if float(pure_white[cy1:cy2, cx1:cx2].mean()) < 0.26:
             return None
 
         # 找彩色/深色主体轮廓
@@ -578,8 +578,8 @@ class ScreenshotExtractorApp:
 
         # 关键：只在主体轮廓内部检查平坦纯白比例
         # 肺图插画内部有大量纯白留白；肉类/活动满幅照片内部是纹理内容，比例极低
-        flat_white = (val >= 246.0) & (sat <= 8.0) & (grad_s <= 8.0)
-        if float(flat_white[by1:by2, bx1:bx2].mean()) < 0.12:
+        flat_white = (val >= 248.0) & (sat <= 6.0) & (grad_s <= 6.0)
+        if float(flat_white[by1:by2, bx1:bx2].mean()) < 0.16:
             return None
 
         dark_pix = (val < 185.0)
@@ -950,6 +950,22 @@ class ScreenshotExtractorApp:
                 while y_top_p < y_bottom_p - 2 and is_ui_row[y_top_p]:
                     y_top_p += 1
 
+                # 向上剥离底部残留淡化预览行（内容强度骤降即停）
+                while y_bottom_p > anchor + 10:
+                    rr = y_bottom_p - 1
+                    ix1 = x_left_p + int((x_right_p - x_left_p) * 0.12)
+                    ix2 = x_right_p - int((x_right_p - x_left_p) * 0.12)
+                    if ix2 <= ix1:
+                        ix1, ix2 = x_left_p, x_right_p
+                    r_sat = sat[rr, ix1:ix2]
+                    r_val = val[rr, ix1:ix2]
+                    r_grad = grad[rr, ix1:ix2]
+                    strong_ratio = float(((r_sat > 35.0) | (r_val < 115.0) | (r_grad > 30.0)).mean())
+                    if strong_ratio < 0.06:
+                        y_bottom_p -= 1
+                    else:
+                        break
+
             x1 = max(0, min(W - 1, int(round(x_left_p / scale))))
             x2 = max(x1 + 1, min(W, int(round(x_right_p / scale))))
             y1 = max(0, min(H - 1, int(round(y_top_p / scale))))
@@ -993,7 +1009,7 @@ class ScreenshotExtractorApp:
                     if abs(peak_y1 - y1) <= 3:
                         y1 = min(H - 2, peak_y1 + 1)
 
-            sy1, sy2 = max(0, y2 - 4), min(H, y2 + 3)
+            sy1, sy2 = max(0, y2 - 3), min(H, y2 + 2)
             if sy2 > sy1 and wx2 > wx1:
                 prof = full_gy[sy1:sy2, wx1:wx2].mean(axis=1)
                 if prof.max() > 6.0:
